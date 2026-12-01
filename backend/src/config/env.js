@@ -21,7 +21,7 @@ const nodeEnv = (process.env.NODE_ENV || 'development').trim();
 const rawOrigin = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173').trim();
 const origins = rawOrigin
   .split(',')
-  .map((item) => item.trim())
+  .map((item) => item.trim().replace(/\/+$/, ''))
   .filter((item) => Boolean(item) && item !== '*');
 
 if (nodeEnv !== 'production') {
@@ -42,6 +42,9 @@ const dataFilePath = path.isAbsolute(rawDataPath)
   : path.resolve(backendRoot, rawDataPath);
 
 const parsedPort = Number.parseInt(process.env.PORT || '4000', 10);
+const dbUrl = (process.env.DATABASE_URL || '').trim();
+const dbHost = (process.env.DB_HOST || '').trim();
+const parsedDbPort = Number.parseInt(process.env.DB_PORT || '4000', 10);
 
 export const env = Object.freeze({
   backendRoot,
@@ -63,6 +66,19 @@ export const env = Object.freeze({
     apiSecret: (process.env.CLOUDINARY_API_SECRET || '').trim(),
     folder: (process.env.CLOUDINARY_FOLDER || 'hosana').trim() || 'hosana',
     uploadPreset: (process.env.CLOUDINARY_UPLOAD_PRESET || '').trim(),
+  }),
+  db: Object.freeze({
+    enabled: Boolean(dbUrl || dbHost),
+    url: dbUrl,
+    host: dbHost,
+    port: Number.isFinite(parsedDbPort) && parsedDbPort > 0 ? parsedDbPort : 4000,
+    user: (process.env.DB_USER || '').trim(),
+    password: process.env.DB_PASSWORD || '',
+    name: (process.env.DB_NAME || 'test').trim() || 'test',
+    ssl: (process.env.DB_SSL || 'true').trim().toLowerCase() !== 'false',
+    sslRejectUnauthorized:
+      (process.env.DB_SSL_REJECT_UNAUTHORIZED || 'true').trim().toLowerCase() !== 'false',
+    caCert: (process.env.DB_CA_CERT || '').replace(/\\n/g, '\n').trim(),
   }),
   dataFilePath,
 });

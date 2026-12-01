@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import env from '../config/env.js';
 import authRoutes from './auth.routes.js';
 import bookingRoutes from './booking.routes.js';
 import contentRoutes from './content.routes.js';
@@ -11,6 +12,7 @@ router.get('/health', (_req, res) => {
     ok: true,
     status: 'healthy',
     service: 'hosana-studio-api',
+    storage: env.db.enabled ? 'tidb' : 'json',
     timestamp: new Date().toISOString(),
   });
 });

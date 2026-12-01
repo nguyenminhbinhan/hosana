@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import mysql from 'mysql2/promise';
 import env from '../config/env.js';
 import { isValidUrlOrEmpty } from '../utils/url.js';
 
@@ -439,6 +440,81 @@ export function createSeedData() {
 }
 
 let writeQueue = Promise.resolve();
+let tidbPool = null;
+let tidbInitPromise = null;
+
+const TIDB_STORE_KEY = 'main';
+
+function buildTidbConfig() {
+  const sslConfig = env.db.ssl
+    ? {
+        minVersion: 'TLSv1.2',
+        rejectUnauthorized: env.db.sslRejectUnauthorized,
+        ...(env.db.caCert ? { ca: env.db.caCert } : {}),
+      }
+    : undefined;
+
+  if (env.db.url) {
+    const parsed = new URL(env.db.url);
+    const dbName = parsed.pathname.replace(/^\/+/, '') || env.db.name || 'test';
+    return {
+      host: parsed.hostname,
+      port: parsed.port ? Number.parseInt(parsed.port, 10) : 4000,
+      user: decodeURIComponent(parsed.username || ''),
+      password: decodeURIComponent(parsed.password || ''),
+      database: dbName,
+      ssl: sslConfig,
+      waitForConnections: true,
+      connectionLimit: 5,
+      queueLimit: 0,
+      enableKeepAlive: true,
+    };
+  }
+
+  return {
+    host: env.db.host,
+    port: env.db.port,
+    user: env.db.user,
+    password: env.db.password,
+    database: env.db.name || 'test',
+    ssl: sslConfig,
+    waitForConnections: true,
+    connectionLimit: 5,
+    queueLimit: 0,
+    enableKeepAlive: true,
+  };
+}
+
+function getTidbPool() {
+  if (!tidbPool) {
+    tidbPool = mysql.createPool(buildTidbConfig());
+  }
+  return tidbPool;
+}
+
+async function ensureTidbReady() {
+  if (!tidbInitPromise) {
+    tidbInitPromise = (async () => {
+      const pool = getTidbPool();
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS hosana_store (
+          store_key VARCHAR(64) PRIMARY KEY,
+          payload LONGTEXT NOT NULL,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        )
+      `);
+      const seedJson = JSON.stringify(createSeedData());
+      await pool.query(
+        'INSERT IGNORE INTO hosana_store (store_key, payload) VALUES (?, ?)',
+        [TIDB_STORE_KEY, seedJson]
+      );
+    })().catch((err) => {
+      tidbInitPromise = null;
+      throw err;
+    });
+  }
+  return tidbInitPromise;
+}
 
 function enqueueWrite(task) {
   const next = writeQueue.then(task, task);
@@ -459,6 +535,10 @@ async function writeFileAtomically(filePath, dataObj) {
 }
 
 export async function ensureDatabase() {
+  if (env.db.enabled) {
+    return ensureTidbReady();
+  }
+
   return enqueueWrite(async () => {
     try {
       const raw = await fs.readFile(env.dataFilePath, 'utf8');
@@ -482,11 +562,39 @@ export async function ensureDatabase() {
 
 export async function readDatabase() {
   await ensureDatabase();
+
+  if (env.db.enabled) {
+    const pool = getTidbPool();
+    const [rows] = await pool.query(
+      'SELECT payload FROM hosana_store WHERE store_key = ? LIMIT 1',
+      [TIDB_STORE_KEY]
+    );
+    if (!Array.isArray(rows) || rows.length === 0) {
+      const seed = createSeedData();
+      await pool.query(
+        'INSERT IGNORE INTO hosana_store (store_key, payload) VALUES (?, ?)',
+        [TIDB_STORE_KEY, JSON.stringify(seed)]
+      );
+      return seed;
+    }
+    return JSON.parse(rows[0].payload);
+  }
+
   const raw = await fs.readFile(env.dataFilePath, 'utf8');
   return JSON.parse(raw);
 }
 
 export async function writeDatabase(nextData) {
+  if (env.db.enabled) {
+    await ensureDatabase();
+    const pool = getTidbPool();
+    await pool.query(
+      'INSERT INTO hosana_store (store_key, payload) VALUES (?, ?) ON DUPLICATE KEY UPDATE payload = VALUES(payload)',
+      [TIDB_STORE_KEY, JSON.stringify(nextData)]
+    );
+    return nextData;
+  }
+
   return enqueueWrite(async () => {
     await writeFileAtomically(env.dataFilePath, nextData);
     return nextData;
@@ -494,6 +602,37 @@ export async function writeDatabase(nextData) {
 }
 
 export async function updateDatabase(mutator) {
+  if (env.db.enabled) {
+    return enqueueWrite(async () => {
+      await ensureDatabase();
+      const pool = getTidbPool();
+      const conn = await pool.getConnection();
+      try {
+        await conn.beginTransaction();
+        const [rows] = await conn.query(
+          'SELECT payload FROM hosana_store WHERE store_key = ? FOR UPDATE',
+          [TIDB_STORE_KEY]
+        );
+        const current =
+          Array.isArray(rows) && rows.length > 0
+            ? JSON.parse(rows[0].payload)
+            : createSeedData();
+        const updated = await mutator(structuredClone(current));
+        await conn.query(
+          'INSERT INTO hosana_store (store_key, payload) VALUES (?, ?) ON DUPLICATE KEY UPDATE payload = VALUES(payload)',
+          [TIDB_STORE_KEY, JSON.stringify(updated)]
+        );
+        await conn.commit();
+        return updated;
+      } catch (err) {
+        await conn.rollback().catch(() => {});
+        throw err;
+      } finally {
+        conn.release();
+      }
+    });
+  }
+
   return enqueueWrite(async () => {
     try {
       await fs.access(env.dataFilePath);

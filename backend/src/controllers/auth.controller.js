@@ -60,7 +60,7 @@ function parseExpiresInMs(expiresIn) {
 function buildCookieOptions() {
   return {
     httpOnly: true,
-    sameSite: 'lax',
+    sameSite: env.isProd ? 'none' : 'lax',
     secure: env.isProd,
     path: '/',
     maxAge: parseExpiresInMs(env.jwt.expiresIn),
@@ -106,7 +106,7 @@ export async function login(req, res, next) {
 export function logout(_req, res) {
   res.clearCookie(AUTH_COOKIE_NAME, {
     httpOnly: true,
-    sameSite: 'lax',
+    sameSite: env.isProd ? 'none' : 'lax',
     secure: env.isProd,
     path: '/',
   });
