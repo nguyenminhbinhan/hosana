@@ -17,6 +17,8 @@ process.env.ADMIN_USERNAME = 'admin';
 process.env.ADMIN_PASSWORD_HASH = `scrypt$${salt}$${hash}`;
 process.env.JWT_SECRET = 'test_jwt_secret_hosana_2026';
 process.env.DATA_FILE_PATH = tempDbPath;
+process.env.DATABASE_URL = '';
+process.env.DB_HOST = '';
 
 const { app } = await import('../src/app.js');
 

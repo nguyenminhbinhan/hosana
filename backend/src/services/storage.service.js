@@ -444,8 +444,24 @@ let tidbPool = null;
 let tidbInitPromise = null;
 
 const TIDB_STORE_KEY = 'main';
+const SYSTEM_SCHEMAS = new Set([
+  'sys',
+  'mysql',
+  'information_schema',
+  'performance_schema',
+]);
 
-function buildTidbConfig() {
+function sanitizeDatabaseName(rawName) {
+  const cleaned = String(rawName || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_]/g, '');
+  if (!cleaned || SYSTEM_SCHEMAS.has(cleaned.toLowerCase())) {
+    return 'hosana';
+  }
+  return cleaned;
+}
+
+function buildTidbConfig({ includeDatabase = true } = {}) {
   const sslConfig = env.db.ssl
     ? {
         minVersion: 'TLSv1.2',
@@ -456,13 +472,13 @@ function buildTidbConfig() {
 
   if (env.db.url) {
     const parsed = new URL(env.db.url);
-    const dbName = parsed.pathname.replace(/^\/+/, '') || env.db.name || 'test';
+    const dbName = sanitizeDatabaseName(parsed.pathname.replace(/^\/+/, '') || env.db.name);
     return {
       host: parsed.hostname,
       port: parsed.port ? Number.parseInt(parsed.port, 10) : 4000,
       user: decodeURIComponent(parsed.username || ''),
       password: decodeURIComponent(parsed.password || ''),
-      database: dbName,
+      ...(includeDatabase ? { database: dbName } : {}),
       ssl: sslConfig,
       waitForConnections: true,
       connectionLimit: 5,
@@ -471,12 +487,13 @@ function buildTidbConfig() {
     };
   }
 
+  const dbName = sanitizeDatabaseName(env.db.name);
   return {
     host: env.db.host,
     port: env.db.port,
     user: env.db.user,
     password: env.db.password,
-    database: env.db.name || 'test',
+    ...(includeDatabase ? { database: dbName } : {}),
     ssl: sslConfig,
     waitForConnections: true,
     connectionLimit: 5,
@@ -487,7 +504,7 @@ function buildTidbConfig() {
 
 function getTidbPool() {
   if (!tidbPool) {
-    tidbPool = mysql.createPool(buildTidbConfig());
+    tidbPool = mysql.createPool(buildTidbConfig({ includeDatabase: true }));
   }
   return tidbPool;
 }
@@ -495,6 +512,18 @@ function getTidbPool() {
 async function ensureTidbReady() {
   if (!tidbInitPromise) {
     tidbInitPromise = (async () => {
+      const targetConfig = buildTidbConfig({ includeDatabase: true });
+      const bootstrapConn = await mysql.createConnection(
+        buildTidbConfig({ includeDatabase: false })
+      );
+      try {
+        await bootstrapConn.query(
+          `CREATE DATABASE IF NOT EXISTS \`${targetConfig.database}\``
+        );
+      } finally {
+        await bootstrapConn.end();
+      }
+
       const pool = getTidbPool();
       await pool.query(`
         CREATE TABLE IF NOT EXISTS hosana_store (
