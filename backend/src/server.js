@@ -7,7 +7,7 @@ async function startServer() {
 
   const server = app.listen(env.port, () => {
     console.log(
-      `[Hosana Studio API] Server running at http://localhost:${env.port} (${env.nodeEnv})`
+      `[Hosana Studio API] Server listening on port ${env.port} (${env.nodeEnv})`
     );
   });
 

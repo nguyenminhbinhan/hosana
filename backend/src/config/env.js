@@ -17,24 +17,14 @@ for (const key of REQUIRED_VARS) {
   }
 }
 
-const nodeEnv = (process.env.NODE_ENV || 'development').trim();
-const rawOrigin = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173').trim();
+const nodeEnv = (process.env.NODE_ENV || 'production').trim();
+const rawOrigin = (
+  process.env.CLIENT_ORIGIN || 'https://frontend-six-tau-v6lgkg5mk4.vercel.app'
+).trim();
 const origins = rawOrigin
   .split(',')
   .map((item) => item.trim().replace(/\/+$/, ''))
   .filter((item) => Boolean(item) && item !== '*');
-
-if (nodeEnv !== 'production') {
-  const expanded = new Set(origins);
-  for (const origin of origins) {
-    if (origin.includes('://localhost:')) {
-      expanded.add(origin.replace('://localhost:', '://127.0.0.1:'));
-    } else if (origin.includes('://127.0.0.1:')) {
-      expanded.add(origin.replace('://127.0.0.1:', '://localhost:'));
-    }
-  }
-  origins.splice(0, origins.length, ...expanded);
-}
 
 const rawDataPath = (process.env.DATA_FILE_PATH || './src/data/hosana-db.json').trim();
 const dataFilePath = path.isAbsolute(rawDataPath)
