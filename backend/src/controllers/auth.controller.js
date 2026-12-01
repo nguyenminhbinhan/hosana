@@ -2,11 +2,18 @@ import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import env from '../config/env.js';
 import { AUTH_COOKIE_NAME } from '../middleware/auth.js';
+import { readDatabase, updateDatabase } from '../services/storage.service.js';
 
 function safeStringEqual(a, b) {
   const hashA = crypto.createHash('sha256').update(String(a), 'utf8').digest();
   const hashB = crypto.createHash('sha256').update(String(b), 'utf8').digest();
   return crypto.timingSafeEqual(hashA, hashB);
+}
+
+export function hashScryptPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
 }
 
 function verifyScryptPassword(password, storedHash) {
@@ -67,30 +74,60 @@ function buildCookieOptions() {
   };
 }
 
+function sanitizeAdmin(admin) {
+  return {
+    id: admin.id,
+    username: admin.username,
+    displayName: admin.displayName || admin.username,
+    role: admin.role || 'admin',
+    createdAt: admin.createdAt || null,
+    updatedAt: admin.updatedAt || null,
+  };
+}
+
+function signAdminToken(admin) {
+  const payload = {
+    id: admin.id,
+    username: admin.username,
+    displayName: admin.displayName || admin.username,
+    role: admin.role || 'admin',
+  };
+  return jwt.sign(payload, env.jwt.secret, {
+    algorithm: 'HS256',
+    expiresIn: env.jwt.expiresIn,
+  });
+}
+
+function findCallerAdmin(admins, reqAdmin) {
+  return (
+    admins.find(
+      (a) =>
+        (reqAdmin.id && a.id === reqAdmin.id) ||
+        safeStringEqual(a.username, reqAdmin.username)
+    ) || null
+  );
+}
+
 export async function login(req, res, next) {
   try {
     const { username, password } = req.body;
+    const db = await readDatabase();
+    const admins = Array.isArray(db.admins) ? db.admins : [];
 
-    const isUsernameValid = safeStringEqual(username, env.admin.username);
-    const isPasswordValid = verifyScryptPassword(password, env.admin.passwordHash);
+    const matchedAdmin = admins.find((a) => safeStringEqual(username, a.username));
+    const isPasswordValid = matchedAdmin
+      ? verifyScryptPassword(password, matchedAdmin.passwordHash)
+      : false;
 
-    if (!isUsernameValid || !isPasswordValid) {
+    if (!matchedAdmin || !isPasswordValid) {
       return res.status(401).json({
         ok: false,
         error: 'Tên đăng nhập hoặc mật khẩu không chính xác.',
       });
     }
 
-    const user = {
-      username: env.admin.username,
-      role: 'admin',
-    };
-
-    const token = jwt.sign(user, env.jwt.secret, {
-      algorithm: 'HS256',
-      expiresIn: env.jwt.expiresIn,
-    });
-
+    const user = sanitizeAdmin(matchedAdmin);
+    const token = signAdminToken(matchedAdmin);
     res.cookie(AUTH_COOKIE_NAME, token, buildCookieOptions());
 
     return res.json({
@@ -114,9 +151,174 @@ export function logout(_req, res) {
   return res.json({ ok: true });
 }
 
-export function getMe(req, res) {
-  return res.json({
-    ok: true,
-    user: req.admin,
-  });
+export async function getMe(req, res, next) {
+  try {
+    const db = await readDatabase();
+    const admins = Array.isArray(db.admins) ? db.admins : [];
+    const matched = findCallerAdmin(admins, req.admin);
+    return res.json({
+      ok: true,
+      user: matched ? sanitizeAdmin(matched) : req.admin,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function listAdmins(_req, res, next) {
+  try {
+    const db = await readDatabase();
+    const admins = Array.isArray(db.admins) ? db.admins : [];
+    return res.json({
+      ok: true,
+      data: admins.map(sanitizeAdmin),
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function createAdmin(req, res, next) {
+  try {
+    const { username, password, displayName } = req.validatedBody;
+    let createdAdmin;
+
+    await updateDatabase((db) => {
+      const admins = Array.isArray(db.admins) ? db.admins : [];
+      const duplicate = admins.some(
+        (a) => a.username.toLowerCase() === username.toLowerCase()
+      );
+      if (duplicate) {
+        const err = new Error(`Tên đăng nhập "${username}" đã tồn tại.`);
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const now = new Date().toISOString();
+      createdAdmin = {
+        id: `adm-${crypto.randomUUID().slice(0, 8)}`,
+        username,
+        displayName,
+        role: 'admin',
+        passwordHash: hashScryptPassword(password),
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.admins = [...admins, createdAdmin];
+      return db;
+    });
+
+    return res.status(201).json({
+      ok: true,
+      data: sanitizeAdmin(createdAdmin),
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function updateAdmin(req, res, next) {
+  try {
+    const { id } = req.params;
+    const { username, displayName, newPassword, currentPassword } = req.validatedBody;
+    let updatedAdmin;
+    let updatedSelf = false;
+
+    await updateDatabase((db) => {
+      const admins = Array.isArray(db.admins) ? db.admins : [];
+      const caller = findCallerAdmin(admins, req.admin);
+      if (!caller || !verifyScryptPassword(currentPassword, caller.passwordHash)) {
+        const err = new Error('Mật khẩu quản trị hiện tại không chính xác.');
+        err.statusCode = 401;
+        throw err;
+      }
+
+      const targetIdx = admins.findIndex((a) => a.id === id);
+      if (targetIdx === -1) {
+        const err = new Error(`Không tìm thấy tài khoản admin với ID "${id}".`);
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const duplicate = admins.some(
+        (a) => a.id !== id && a.username.toLowerCase() === username.toLowerCase()
+      );
+      if (duplicate) {
+        const err = new Error(`Tên đăng nhập "${username}" đã được sử dụng.`);
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const target = admins[targetIdx];
+      updatedSelf = caller.id === target.id;
+
+      updatedAdmin = {
+        ...target,
+        username,
+        displayName,
+        passwordHash: newPassword
+          ? hashScryptPassword(newPassword)
+          : target.passwordHash,
+        updatedAt: new Date().toISOString(),
+      };
+      admins[targetIdx] = updatedAdmin;
+      db.admins = admins;
+      return db;
+    });
+
+    const sanitized = sanitizeAdmin(updatedAdmin);
+    let freshToken;
+    if (updatedSelf) {
+      freshToken = signAdminToken(updatedAdmin);
+      res.cookie(AUTH_COOKIE_NAME, freshToken, buildCookieOptions());
+    }
+
+    return res.json({
+      ok: true,
+      data: sanitized,
+      ...(freshToken ? { token: freshToken, user: sanitized } : {}),
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function deleteAdmin(req, res, next) {
+  try {
+    const { id } = req.params;
+    let removedAdmin;
+
+    await updateDatabase((db) => {
+      const admins = Array.isArray(db.admins) ? db.admins : [];
+      if (admins.length <= 1) {
+        const err = new Error('Không thể xóa tài khoản quản trị cuối cùng.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const caller = findCallerAdmin(admins, req.admin);
+      const target = admins.find((a) => a.id === id);
+      if (!target) {
+        const err = new Error(`Không tìm thấy tài khoản admin với ID "${id}".`);
+        err.statusCode = 404;
+        throw err;
+      }
+      if (caller && caller.id === target.id) {
+        const err = new Error('Không thể tự xóa tài khoản đang đăng nhập.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      removedAdmin = target;
+      db.admins = admins.filter((a) => a.id !== id);
+      return db;
+    });
+
+    return res.json({
+      ok: true,
+      data: sanitizeAdmin(removedAdmin),
+    });
+  } catch (err) {
+    return next(err);
+  }
 }

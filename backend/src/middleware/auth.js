@@ -40,7 +40,9 @@ export function requireAuth(req, res, next) {
       });
     }
     req.admin = {
+      id: typeof decoded.id === 'string' ? decoded.id : '',
       username: decoded.username,
+      displayName: typeof decoded.displayName === 'string' ? decoded.displayName : decoded.username,
       role: decoded.role || 'admin',
     };
     return next();

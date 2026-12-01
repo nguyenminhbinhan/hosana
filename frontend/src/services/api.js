@@ -399,6 +399,10 @@ async function request(path, options = {}) {
     throw normalizeError(response.status, payload, `Lỗi máy chủ (${response.status})`);
   }
 
+  if (payload?.token && (path === '/auth/login' || path.startsWith('/auth/admins/'))) {
+    setStoredToken(payload.token);
+  }
+
   return unwrapPayload(payload);
 }
 
@@ -462,6 +466,23 @@ export const api = {
 
   async getMe() {
     return request('/auth/me');
+  },
+
+  async getAdmins() {
+    const res = await request('/auth/admins');
+    return Array.isArray(res) ? res : res?.admins || [];
+  },
+
+  createAdmin(payload) {
+    return request('/auth/admins', { method: 'POST', body: payload });
+  },
+
+  updateAdmin(id, payload) {
+    return request(`/auth/admins/${id}`, { method: 'PUT', body: payload });
+  },
+
+  deleteAdmin(id) {
+    return request(`/auth/admins/${id}`, { method: 'DELETE' });
   },
 
   // CMS Content Updates

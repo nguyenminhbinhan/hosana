@@ -436,7 +436,28 @@ export function createSeedData() {
       },
     },
     bookings: [],
+    admins: [buildDefaultAdminRecord()],
   };
+}
+
+function buildDefaultAdminRecord() {
+  const now = new Date().toISOString();
+  return {
+    id: 'adm-1',
+    username: env.admin.username,
+    displayName: 'Quản trị viên chính',
+    role: 'admin',
+    passwordHash: env.admin.passwordHash,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function ensureAdminsArray(admins) {
+  if (Array.isArray(admins) && admins.length > 0) {
+    return admins;
+  }
+  return [buildDefaultAdminRecord()];
 }
 
 let writeQueue = Promise.resolve();
@@ -606,11 +627,15 @@ export async function readDatabase() {
       );
       return seed;
     }
-    return JSON.parse(rows[0].payload);
+    const parsed = JSON.parse(rows[0].payload);
+    parsed.admins = ensureAdminsArray(parsed.admins);
+    return parsed;
   }
 
   const raw = await fs.readFile(env.dataFilePath, 'utf8');
-  return JSON.parse(raw);
+  const parsed = JSON.parse(raw);
+  parsed.admins = ensureAdminsArray(parsed.admins);
+  return parsed;
 }
 
 export async function writeDatabase(nextData) {
@@ -646,6 +671,7 @@ export async function updateDatabase(mutator) {
           Array.isArray(rows) && rows.length > 0
             ? JSON.parse(rows[0].payload)
             : createSeedData();
+        current.admins = ensureAdminsArray(current.admins);
         const updated = await mutator(structuredClone(current));
         await conn.query(
           'INSERT INTO hosana_store (store_key, payload) VALUES (?, ?) ON DUPLICATE KEY UPDATE payload = VALUES(payload)',
@@ -675,6 +701,7 @@ export async function updateDatabase(mutator) {
 
     const raw = await fs.readFile(env.dataFilePath, 'utf8');
     const current = JSON.parse(raw);
+    current.admins = ensureAdminsArray(current.admins);
     const updated = await mutator(structuredClone(current));
     await writeFileAtomically(env.dataFilePath, updated);
     return updated;
@@ -689,10 +716,11 @@ export async function getPublicContent() {
 
 export async function exportDatabase() {
   const db = await readDatabase();
+  const { admins: _omitAdmins, ...exportable } = db;
   return {
     exportedAt: new Date().toISOString(),
     version: 1,
-    data: db,
+    data: exportable,
   };
 }
 
@@ -804,6 +832,7 @@ export async function importDatabase(payload) {
     audio: candidate.audio,
     contact: candidate.contact,
     bookings: Array.isArray(candidate.bookings) ? candidate.bookings : current.bookings || [],
+    admins: ensureAdminsArray(current.admins),
   }));
 
   const { home, band, instruments, shows, audio, contact } = saved;

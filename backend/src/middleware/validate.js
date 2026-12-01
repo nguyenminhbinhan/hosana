@@ -90,6 +90,72 @@ export function validateLogin(req, res, next) {
   next();
 }
 
+const USERNAME_REGEX = /^[a-zA-Z0-9_.-]{3,40}$/;
+
+export function validateAdminCreate(req, res, next) {
+  const body = req.body || {};
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  const displayName =
+    typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : '';
+
+  if (!USERNAME_REGEX.test(username)) {
+    return validationFailure(
+      res,
+      'Tên đăng nhập dài 3–40 ký tự, chỉ gồm chữ cái, số và các ký tự _, ., -.'
+    );
+  }
+  if (password.length < 8 || password.length > 128) {
+    return validationFailure(res, 'Mật khẩu mới phải có độ dài từ 8 đến 128 ký tự.');
+  }
+
+  req.validatedBody = {
+    username,
+    password,
+    displayName: displayName || username,
+  };
+  next();
+}
+
+export function validateAdminUpdate(req, res, next) {
+  const body = req.body || {};
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const newPassword =
+    typeof body.newPassword === 'string'
+      ? body.newPassword
+      : typeof body.password === 'string'
+        ? body.password
+        : '';
+  const currentPassword =
+    typeof body.currentPassword === 'string' ? body.currentPassword : '';
+  const displayName =
+    typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : '';
+
+  if (!USERNAME_REGEX.test(username)) {
+    return validationFailure(
+      res,
+      'Tên đăng nhập dài 3–40 ký tự, chỉ gồm chữ cái, số và các ký tự _, ., -.'
+    );
+  }
+  if (newPassword && (newPassword.length < 8 || newPassword.length > 128)) {
+    return validationFailure(res, 'Mật khẩu mới phải có độ dài từ 8 đến 128 ký tự.');
+  }
+  if (!currentPassword) {
+    return validationFailure(
+      res,
+      'Vui lòng nhập mật khẩu quản trị hiện tại để xác nhận thay đổi.'
+    );
+  }
+
+  req.validatedBody = {
+    username,
+    displayName: displayName || username,
+    newPassword,
+    currentPassword,
+  };
+  next();
+}
+
 export function validateHome(req, res, next) {
   const body = req.body || {};
   const requiredFields = ['badge', 'headline', 'subheadline'];

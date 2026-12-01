@@ -366,3 +366,127 @@ test('URL safety, nested XSS sanitization, and upload validation', async () => {
   });
   assert.equal(bigUpload.status, 400);
 });
+
+test('Admin account CRUD requires auth, enforces currentPassword on update, and preserves export hygiene', async () => {
+  // Unauthenticated admin management must return 401
+  const unauthChecks = await Promise.all([
+    request('/api/auth/admins'),
+    request('/api/auth/admins', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'hacker', password: 'Password123!' }),
+    }),
+    request('/api/auth/admins/adm-1', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'hacker', currentPassword: 'wrong' }),
+    }),
+    request('/api/auth/admins/adm-1', { method: 'DELETE' }),
+  ]);
+  for (const res of unauthChecks) {
+    assert.equal(res.status, 401);
+  }
+
+  // Login as primary admin
+  const loginRes = await request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: testPassword }),
+  });
+  assert.equal(loginRes.status, 200);
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${loginRes.body.token}`,
+  };
+
+  // List admins must omit passwordHash
+  const listRes = await request('/api/auth/admins', { headers: authHeaders });
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.body.data.length, 1);
+  assert.equal('passwordHash' in listRes.body.data[0], false);
+
+  // Export must also omit admins / passwordHash
+  const exportRes = await request('/api/content/export', { headers: authHeaders });
+  assert.equal(exportRes.status, 200);
+  assert.equal('admins' in exportRes.body.data, false);
+
+  // Create second admin
+  const secondPass = 'ManagerSecret!2026';
+  const createRes = await request('/api/auth/admins', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      username: 'hosana.manager',
+      displayName: 'Quản lý Sân khấu',
+      password: secondPass,
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  assert.equal(createRes.body.data.username, 'hosana.manager');
+  const secondId = createRes.body.data.id;
+
+  // New admin can log in
+  const loginSecond = await request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'hosana.manager', password: secondPass }),
+  });
+  assert.equal(loginSecond.status, 200);
+
+  // Updating admin with wrong currentPassword fails 401
+  const badUpdate = await request(`/api/auth/admins/${secondId}`, {
+    method: 'PUT',
+    headers: authHeaders,
+    body: JSON.stringify({
+      username: 'hosana.director',
+      displayName: 'Giám đốc',
+      newPassword: 'UpdatedSecret!2026',
+      currentPassword: 'WrongCurrentPassword!',
+    }),
+  });
+  assert.equal(badUpdate.status, 401);
+
+  // Updating admin with valid currentPassword succeeds
+  const updatedPass = 'UpdatedSecret!2026';
+  const goodUpdate = await request(`/api/auth/admins/${secondId}`, {
+    method: 'PUT',
+    headers: authHeaders,
+    body: JSON.stringify({
+      username: 'hosana.director',
+      displayName: 'Giám đốc',
+      newPassword: updatedPass,
+      currentPassword: testPassword,
+    }),
+  });
+  assert.equal(goodUpdate.status, 200);
+  assert.equal(goodUpdate.body.data.username, 'hosana.director');
+
+  // Login works with updated credentials and fails with old ones
+  const oldLoginFail = await request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'hosana.manager', password: secondPass }),
+  });
+  assert.equal(oldLoginFail.status, 401);
+
+  const newLoginOk = await request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'hosana.director', password: updatedPass }),
+  });
+  assert.equal(newLoginOk.status, 200);
+
+  // Cannot self-delete, can delete other admin, cannot delete last admin
+  const primaryId = listRes.body.data[0].id;
+  const selfDel = await request(`/api/auth/admins/${primaryId}`, {
+    method: 'DELETE',
+    headers: authHeaders,
+  });
+  assert.equal(selfDel.status, 400);
+
+  const delSecond = await request(`/api/auth/admins/${secondId}`, {
+    method: 'DELETE',
+    headers: authHeaders,
+  });
+  assert.equal(delSecond.status, 200);
+});

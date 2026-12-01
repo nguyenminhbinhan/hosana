@@ -5,6 +5,7 @@ import api from '../services/api';
 import audioEngine from '../services/audioEngine';
 import env from '../config/env';
 import CloudinaryPicker, { CloudinaryImageField } from '../components/CloudinaryPicker';
+import AdminAccountManager from '../components/AdminAccountManager';
 import { getSafeUrl } from '../utils/safeUrl';
 
 const TABS = [
@@ -13,7 +14,8 @@ const TABS = [
   { key: 'instruments', label: 'Nhạc cụ', icon: 'bi-vinyl' },
   { key: 'shows', label: 'Show diễn', icon: 'bi-ticket-perforated' },
   { key: 'audio', label: 'Âm thanh', icon: 'bi-soundwave' },
-  { key: 'contact', label: 'Liên hệ & Booking', icon: 'bi-envelope-paper' }
+  { key: 'contact', label: 'Liên hệ & Booking', icon: 'bi-envelope-paper' },
+  { key: 'admins', label: 'Tài khoản Admin', icon: 'bi-shield-lock' }
 ];
 
 const BOOKING_STATUS_OPTIONS = [
@@ -1830,6 +1832,9 @@ export default function AdminPage({ content, reloadContent }) {
             </div>
           </div>
         )}
+
+        {/* TAB 7: ADMIN ACCOUNTS */}
+        {activeTab === 'admins' && <AdminAccountManager />}
       </div>
 
       {/* Global Cloudinary Library Modal */}

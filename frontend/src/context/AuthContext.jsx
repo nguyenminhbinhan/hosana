@@ -44,6 +44,12 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
+  const syncUser = useCallback((nextUser) => {
+    if (nextUser) {
+      setUser((prev) => ({ ...(prev || {}), ...nextUser }));
+    }
+  }, []);
+
   return (
     <AuthContext.Provider
       value={{
@@ -52,6 +58,7 @@ export function AuthProvider({ children }) {
         loading,
         login,
         logout,
+        syncUser,
         refreshAuth: checkAuth
       }}
     >
