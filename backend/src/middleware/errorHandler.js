@@ -8,7 +8,22 @@ export function notFoundHandler(req, res) {
   });
 }
 
-export function errorHandler(err, _req, res, _next) {
+function logStructuredError(req, statusCode, message) {
+  const rawPath = req?.originalUrl || req?.path || '/';
+  const cleanPath = String(rawPath).split('?')[0];
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      timestamp: new Date().toISOString(),
+      method: req?.method || 'UNKNOWN',
+      path: cleanPath,
+      statusCode,
+      message: String(message || 'Unknown error'),
+    })
+  );
+}
+
+export function errorHandler(err, req, res, _next) {
   if (err instanceof multer.MulterError) {
     let message = 'Lỗi tải tệp lên máy chủ.';
     if (err.code === 'LIMIT_FILE_SIZE') {
@@ -16,6 +31,7 @@ export function errorHandler(err, _req, res, _next) {
     } else if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') {
       message = 'Chỉ được phép tải lên 1 tệp hình ảnh mỗi lần.';
     }
+    logStructuredError(req, 400, message);
     return res.status(400).json({
       ok: false,
       error: message,
@@ -23,9 +39,11 @@ export function errorHandler(err, _req, res, _next) {
   }
 
   if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    const message = 'Dữ liệu JSON gửi lên không hợp lệ.';
+    logStructuredError(req, 400, message);
     return res.status(400).json({
       ok: false,
-      error: 'Dữ liệu JSON gửi lên không hợp lệ.',
+      error: message,
     });
   }
 
@@ -35,6 +53,8 @@ export function errorHandler(err, _req, res, _next) {
       ? err.status
       : 500;
   const statusCode = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+
+  logStructuredError(req, statusCode, err?.message || 'Internal Server Error');
 
   if (statusCode >= 500 && !env.isProd) {
     console.error('[Server Error]', err);
@@ -46,6 +66,7 @@ export function errorHandler(err, _req, res, _next) {
       statusCode >= 500 && env.isProd
         ? 'Đã xảy ra lỗi nội bộ máy chủ.'
         : err?.message || 'Đã xảy ra lỗi nội bộ máy chủ.',
+    ...(statusCode < 500 && err?.extra && typeof err.extra === 'object' ? err.extra : {}),
   };
 
   if (!env.isProd && statusCode >= 500 && err?.stack) {

@@ -43,7 +43,7 @@ export function requireAuth(req, res, next) {
       id: typeof decoded.id === 'string' ? decoded.id : '',
       username: decoded.username,
       displayName: typeof decoded.displayName === 'string' ? decoded.displayName : decoded.username,
-      role: decoded.role || 'admin',
+      role: decoded.role === 'super_admin' || decoded.role === 'editor' ? decoded.role : 'editor',
     };
     return next();
   } catch (err) {
@@ -56,6 +56,24 @@ export function requireAuth(req, res, next) {
       error: message,
     });
   }
+}
+
+export function requireRole(...allowedRoles) {
+  return (req, res, next) => {
+    if (!req.admin) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Phiên đăng nhập không hợp lệ hoặc chưa xác thực.',
+      });
+    }
+    if (!allowedRoles.includes(req.admin.role)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Bạn không có quyền thực hiện thao tác này.',
+      });
+    }
+    return next();
+  };
 }
 
 export default requireAuth;

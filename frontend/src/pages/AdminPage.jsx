@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import api from '../services/api';
 import audioEngine from '../services/audioEngine';
 import env from '../config/env';
-import CloudinaryPicker, { CloudinaryImageField } from '../components/CloudinaryPicker';
-import AdminAccountManager from '../components/AdminAccountManager';
-import { getSafeUrl } from '../utils/safeUrl';
+import CloudinaryImageField from '../components/CloudinaryImageField';
+import StageSpinner from '../components/StageSpinner';
+import { getSafeAudioUrl, getSafeUrl } from '../utils/safeUrl';
+
+const CloudinaryPicker = lazy(() => import('../components/CloudinaryPicker'));
+const AdminAccountManager = lazy(() => import('../components/AdminAccountManager'));
 
 const TABS = [
   { key: 'home', label: 'Trang chủ', icon: 'bi-house-door' },
@@ -26,6 +29,14 @@ const BOOKING_STATUS_OPTIONS = [
   { value: 'completed', label: 'Hoàn thành' },
   { value: 'archived', label: 'Lưu trữ' },
   { value: 'cancelled', label: 'Đã hủy' }
+];
+
+const BOOKING_FILTER_PILLS = [
+  { key: 'all', label: 'Tất cả' },
+  { key: 'new', label: 'Mới' },
+  { key: 'contacted', label: 'Đã liên hệ' },
+  { key: 'confirmed', label: 'Đã xác nhận' },
+  { key: 'cancelled', label: 'Đã hủy' }
 ];
 
 const EMPTY_MEMBER = {
@@ -81,11 +92,16 @@ const EMPTY_AUDIO = {
 export default function AdminPage({ content, reloadContent }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const isSuperAdmin = user?.role === 'super_admin';
+  const isEditor = !isSuperAdmin;
 
   const [activeTab, setActiveTab] = useState('home');
   const [notice, setNotice] = useState({ type: '', message: '' });
+  const [conflictError, setConflictError] = useState(false);
   const [saving, setSaving] = useState(false);
   const [mediaModalOpen, setMediaModalOpen] = useState(false);
+  const [importPreview, setImportPreview] = useState(null);
+  const [importingJson, setImportingJson] = useState(false);
 
   // 1. Home state
   const [homeForm, setHomeForm] = useState({
@@ -137,6 +153,16 @@ export default function AdminPage({ content, reloadContent }) {
   const [bookings, setBookings] = useState([]);
   const [loadingBookings, setLoadingBookings] = useState(false);
   const [selectedBooking, setSelectedBooking] = useState(null);
+  const [bookingStatusFilter, setBookingStatusFilter] = useState('all');
+  const [bookingSearch, setBookingSearch] = useState('');
+  const [bookingNotes, setBookingNotes] = useState({});
+  const [savingBookingId, setSavingBookingId] = useState('');
+
+  useEffect(() => {
+    if (isEditor && activeTab === 'admins') {
+      setActiveTab('home');
+    }
+  }, [isEditor, activeTab]);
 
   useEffect(() => {
     if (!content) return;
@@ -184,6 +210,11 @@ export default function AdminPage({ content, reloadContent }) {
     try {
       const list = await api.getBookings();
       setBookings(list);
+      const notesMap = {};
+      list.forEach((b) => {
+        notesMap[b.id] = b.internalNote ?? b.adminNote ?? '';
+      });
+      setBookingNotes(notesMap);
     } catch (err) {
       setNotice({
         type: 'danger',
@@ -200,9 +231,20 @@ export default function AdminPage({ content, reloadContent }) {
     }
   }, [activeTab, loadBookings]);
 
+  const handleReloadLatest = async () => {
+    setConflictError(false);
+    setNotice({ type: '', message: '' });
+    await reloadContent();
+    setNotice({
+      type: 'success',
+      message: 'Đã tải lại dữ liệu mới nhất từ máy chủ.'
+    });
+  };
+
   const runAction = async (fn, successMsg) => {
     setSaving(true);
     setNotice({ type: '', message: '' });
+    setConflictError(false);
     try {
       await fn();
       await reloadContent();
@@ -211,10 +253,14 @@ export default function AdminPage({ content, reloadContent }) {
       }
       return true;
     } catch (err) {
-      setNotice({
-        type: 'danger',
-        message: err.message || 'Thao tác không thành công.'
-      });
+      if (err?.status === 409) {
+        setConflictError(true);
+      } else {
+        setNotice({
+          type: 'danger',
+          message: err.message || 'Thao tác không thành công.'
+        });
+      }
       return false;
     } finally {
       setSaving(false);
@@ -242,20 +288,53 @@ export default function AdminPage({ content, reloadContent }) {
   const handleImportJson = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setNotice({ type: '', message: '' });
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      await runAction(
-        () => api.importContent(parsed),
-        'Đã nhập dữ liệu JSON vào hệ thống thành công!'
-      );
+      const previewRes = await api.importContent(parsed, { dryRun: true });
+
+      const currentCounts = previewRes?.current || previewRes?.counts?.current || {
+        members: (content?.band?.members || []).length,
+        instruments: (content?.instruments || []).length,
+        shows: (content?.shows || []).length,
+        audio: (content?.audio || []).length,
+        bookings: bookings.length
+      };
+      const incomingCounts = previewRes?.incoming || previewRes?.counts?.incoming || {
+        members: Array.isArray(parsed?.band?.members) ? parsed.band.members.length : 0,
+        instruments: Array.isArray(parsed?.instruments) ? parsed.instruments.length : 0,
+        shows: Array.isArray(parsed?.shows) ? parsed.shows.length : 0,
+        audio: Array.isArray(parsed?.audio) ? parsed.audio.length : 0,
+        bookings: Array.isArray(parsed?.bookings) ? parsed.bookings.length : 0
+      };
+
+      setImportPreview({
+        fileName: file.name,
+        parsed,
+        currentCounts,
+        incomingCounts
+      });
     } catch (err) {
       setNotice({
         type: 'danger',
-        message: err.message || 'Tệp JSON không hợp lệ hoặc nhập dữ liệu thất bại.'
+        message: err.message || 'Tệp JSON không hợp lệ hoặc kiểm tra dry-run thất bại.'
       });
     } finally {
       e.target.value = '';
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!importPreview?.parsed) return;
+    setImportingJson(true);
+    const ok = await runAction(
+      () => api.importContent(importPreview.parsed, { dryRun: false }),
+      'Đã nhập dữ liệu JSON vào hệ thống thành công!'
+    );
+    setImportingJson(false);
+    if (ok) {
+      setImportPreview(null);
     }
   };
 
@@ -267,7 +346,10 @@ export default function AdminPage({ content, reloadContent }) {
   // Tab 1: Home Save
   const handleSaveHome = (e) => {
     e.preventDefault();
-    runAction(() => api.updateHome(homeForm), 'Đã cập nhật nội dung Trang chủ!');
+    runAction(
+      () => api.updateHome(homeForm, content?.version),
+      'Đã cập nhật nội dung Trang chủ!'
+    );
   };
 
   // Tab 2: Story & Members
@@ -280,12 +362,15 @@ export default function AdminPage({ content, reloadContent }) {
 
     runAction(
       () =>
-        api.updateStory({
-          title: storyForm.title,
-          subtitle: storyForm.subtitle,
-          paragraphs,
-          pillars: storyForm.pillars
-        }),
+        api.updateStory(
+          {
+            title: storyForm.title,
+            subtitle: storyForm.subtitle,
+            paragraphs,
+            pillars: storyForm.pillars
+          },
+          content?.version
+        ),
       'Đã lưu Câu chuyện nghệ thuật!'
     );
   };
@@ -307,7 +392,7 @@ export default function AdminPage({ content, reloadContent }) {
     const ok = await runAction(
       () =>
         memberForm.id
-          ? api.updateMember(memberForm.id, payload)
+          ? api.updateMember(memberForm.id, payload, content?.version)
           : api.createMember(payload),
       memberForm.id ? 'Đã cập nhật thành viên!' : 'Đã thêm thành viên mới!'
     );
@@ -345,7 +430,7 @@ export default function AdminPage({ content, reloadContent }) {
     const ok = await runAction(
       () =>
         instrumentForm.id
-          ? api.updateInstrument(instrumentForm.id, payload)
+          ? api.updateInstrument(instrumentForm.id, payload, content?.version)
           : api.createInstrument(payload),
       instrumentForm.id ? 'Đã cập nhật nhạc cụ!' : 'Đã thêm nhạc cụ mới!'
     );
@@ -403,7 +488,7 @@ export default function AdminPage({ content, reloadContent }) {
     const ok = await runAction(
       () =>
         showForm.id
-          ? api.updateShow(showForm.id, payload)
+          ? api.updateShow(showForm.id, payload, content?.version)
           : api.createShow(payload),
       showForm.id ? 'Đã cập nhật show diễn!' : 'Đã thêm show diễn mới!'
     );
@@ -438,6 +523,14 @@ export default function AdminPage({ content, reloadContent }) {
       setNotice({ type: 'danger', message: 'Vui lòng nhập Tên bản nhạc.' });
       return;
     }
+    const rawAudioUrl = audioForm.audioUrl.trim();
+    if (rawAudioUrl && !getSafeAudioUrl(rawAudioUrl)) {
+      setNotice({
+        type: 'danger',
+        message: 'URL Audio không hợp lệ. Chỉ chấp nhận https:// hoặc đường dẫn nội bộ /...'
+      });
+      return;
+    }
     const payload = {
       title: audioForm.title.trim(),
       artist: audioForm.artist.trim(),
@@ -446,7 +539,7 @@ export default function AdminPage({ content, reloadContent }) {
       bpm: Number(audioForm.bpm) || 80,
       key: audioForm.key.trim(),
       mode: audioForm.mode,
-      audioUrl: audioForm.audioUrl.trim(),
+      audioUrl: rawAudioUrl,
       coverUrl: audioForm.coverUrl.trim(),
       description: audioForm.description.trim()
     };
@@ -454,7 +547,7 @@ export default function AdminPage({ content, reloadContent }) {
     const ok = await runAction(
       () =>
         audioForm.id
-          ? api.updateAudio(audioForm.id, payload)
+          ? api.updateAudio(audioForm.id, payload, content?.version)
           : api.createAudio(payload),
       audioForm.id ? 'Đã cập nhật bản thu!' : 'Đã thêm bản thu mới!'
     );
@@ -485,18 +578,57 @@ export default function AdminPage({ content, reloadContent }) {
   // Tab 6: Contact & Bookings
   const handleSaveContact = (e) => {
     e.preventDefault();
-    runAction(() => api.updateContact(contactForm), 'Đã lưu thông tin liên hệ!');
+    runAction(
+      () => api.updateContact(contactForm, content?.version),
+      'Đã lưu thông tin liên hệ!'
+    );
   };
 
-  const handleBookingStatusChange = async (id, status) => {
+  const handleBookingStatusChange = async (booking, status) => {
+    const id = booking.id;
+    const internalNote = bookingNotes[id] ?? booking.internalNote ?? booking.adminNote ?? '';
+    setSavingBookingId(id);
     try {
-      await api.updateBookingStatus(id, status);
+      const updated = await api.updateBooking(id, { status, internalNote });
       setBookings((prev) =>
-        prev.map((b) => (b.id === id ? { ...b, status } : b))
+        prev.map((b) =>
+          b.id === id ? { ...b, ...(updated || {}), status, internalNote } : b
+        )
       );
+      if (selectedBooking?.id === id) {
+        setSelectedBooking((prev) => (prev ? { ...prev, status, internalNote } : prev));
+      }
       setNotice({ type: 'success', message: 'Đã cập nhật trạng thái booking.' });
     } catch (err) {
       setNotice({ type: 'danger', message: err.message || 'Cập nhật trạng thái thất bại.' });
+    } finally {
+      setSavingBookingId('');
+    }
+  };
+
+  const handleSaveBookingNote = async (booking) => {
+    const id = booking.id;
+    const internalNote = bookingNotes[id] ?? '';
+    const status = booking.status || 'new';
+    setSavingBookingId(id);
+    try {
+      const updated = await api.updateBooking(id, { status, internalNote });
+      setBookings((prev) =>
+        prev.map((b) =>
+          b.id === id ? { ...b, ...(updated || {}), status, internalNote } : b
+        )
+      );
+      if (selectedBooking?.id === id) {
+        setSelectedBooking((prev) => (prev ? { ...prev, internalNote } : prev));
+      }
+      setNotice({
+        type: 'success',
+        message: `Đã lưu ghi chú nội bộ cho "${booking.name}".`
+      });
+    } catch (err) {
+      setNotice({ type: 'danger', message: err.message || 'Lưu ghi chú thất bại.' });
+    } finally {
+      setSavingBookingId('');
     }
   };
 
@@ -505,11 +637,35 @@ export default function AdminPage({ content, reloadContent }) {
     try {
       await api.deleteBooking(booking.id);
       setBookings((prev) => prev.filter((b) => b.id !== booking.id));
+      if (selectedBooking?.id === booking.id) {
+        setSelectedBooking(null);
+      }
       setNotice({ type: 'success', message: 'Đã xóa yêu cầu booking.' });
     } catch (err) {
       setNotice({ type: 'danger', message: err.message || 'Xóa booking thất bại.' });
     }
   };
+
+  const visibleTabs = useMemo(
+    () => (isEditor ? TABS.filter((tab) => tab.key !== 'admins') : TABS),
+    [isEditor]
+  );
+
+  const filteredBookings = useMemo(() => {
+    const q = bookingSearch.trim().toLowerCase();
+    return bookings.filter((b) => {
+      const matchesStatus =
+        bookingStatusFilter === 'all' || (b.status || 'new') === bookingStatusFilter;
+      if (!matchesStatus) return false;
+      if (!q) return true;
+      return (
+        String(b.name || '').toLowerCase().includes(q) ||
+        String(b.phone || '').toLowerCase().includes(q) ||
+        String(b.email || '').toLowerCase().includes(q) ||
+        String(b.message || '').toLowerCase().includes(q)
+      );
+    });
+  }, [bookings, bookingStatusFilter, bookingSearch]);
 
   const members = content?.band?.members || [];
   const instruments = content?.instruments || [];
@@ -529,6 +685,14 @@ export default function AdminPage({ content, reloadContent }) {
                   <i className="bi bi-person-check" />
                   {user?.username || 'admin'}
                 </span>
+                <span className={`status-pill ${isEditor ? 'status-pill--past' : 'status-pill--upcoming'}`}>
+                  {isEditor ? 'Editor' : 'Super Admin'}
+                </span>
+                {content?.version !== null && content?.version !== undefined && (
+                  <span className="font-mono small text-stage-muted">
+                    v{content.version}
+                  </span>
+                )}
               </div>
               <h1 className="font-display fs-1 text-ivory mb-0">
                 Bảng điều khiển Quản trị Nội dung
@@ -545,16 +709,18 @@ export default function AdminPage({ content, reloadContent }) {
                 Xuất JSON
               </button>
 
-              <label className="btn btn-stage-outline btn-sm mb-0">
-                <i className="bi bi-upload text-gold me-2" />
-                Nhập JSON
-                <input
-                  type="file"
-                  accept="application/json,.json"
-                  className="d-none"
-                  onChange={handleImportJson}
-                />
-              </label>
+              {!isEditor && (
+                <label className="btn btn-stage-outline btn-sm mb-0">
+                  <i className="bi bi-upload text-gold me-2" />
+                  Nhập JSON
+                  <input
+                    type="file"
+                    accept="application/json,.json"
+                    className="d-none"
+                    onChange={handleImportJson}
+                  />
+                </label>
+              )}
 
               <button
                 type="button"
@@ -577,6 +743,34 @@ export default function AdminPage({ content, reloadContent }) {
           </div>
         </div>
 
+        {/* 409 Conflict Optimistic Locking Banner */}
+        {conflictError && (
+          <div
+            className="alert d-flex flex-wrap justify-content-between align-items-center gap-3 mb-4"
+            role="alert"
+            style={{
+              background: 'rgba(239, 43, 79, 0.14)',
+              border: '1px solid rgba(239, 43, 79, 0.5)',
+              color: '#f7f4ee'
+            }}
+          >
+            <div className="d-flex align-items-center gap-2">
+              <i className="bi bi-exclamation-triangle-fill text-crimson fs-5" />
+              <span>
+                <strong>Dữ liệu vừa được cập nhật ở phiên khác.</strong> Vui lòng tải lại bản mới nhất trước khi lưu thay đổi.
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-gold btn-sm"
+              onClick={handleReloadLatest}
+            >
+              <i className="bi bi-arrow-clockwise me-1" />
+              Tải lại dữ liệu mới nhất
+            </button>
+          </div>
+        )}
+
         {/* Feedback Banner */}
         {notice.message && (
           <div className={`alert alert-${notice.type} d-flex justify-content-between align-items-center mb-4`}>
@@ -590,9 +784,9 @@ export default function AdminPage({ content, reloadContent }) {
           </div>
         )}
 
-        {/* 6 Navigation Tabs */}
+        {/* Navigation Tabs */}
         <div className="d-flex flex-wrap gap-2 mb-4">
-          {TABS.map((tab) => (
+          {visibleTabs.map((tab) => (
             <button
               key={tab.key}
               type="button"
@@ -957,6 +1151,37 @@ export default function AdminPage({ content, reloadContent }) {
                     }
                   />
                 </div>
+
+                {/* Soft Checklist Reminder for Member */}
+                {(!memberForm.avatarUrl.trim() || !memberForm.bio.trim()) && (
+                  <div
+                    className="p-2 px-3 rounded-3 small mb-3"
+                    style={{
+                      background: 'rgba(247, 198, 94, 0.06)',
+                      border: '1px solid rgba(247, 198, 94, 0.22)'
+                    }}
+                  >
+                    <div className="text-gold fw-semibold mb-1" style={{ fontSize: '0.78rem' }}>
+                      <i className="bi bi-lightbulb me-1" />
+                      Gợi ý hoàn thiện hồ sơ thành viên:
+                    </div>
+                    <ul className="list-unstyled mb-0 text-stage-muted" style={{ fontSize: '0.78rem' }}>
+                      {!memberForm.avatarUrl.trim() && (
+                        <li>
+                          <i className="bi bi-dot text-warning me-1" />
+                          Chưa có ảnh chân dung (Avatar)
+                        </li>
+                      )}
+                      {!memberForm.bio.trim() && (
+                        <li>
+                          <i className="bi bi-dot text-warning me-1" />
+                          Chưa có tiểu sử ngắn
+                        </li>
+                      )}
+                    </ul>
+                  </div>
+                )}
+
                 <button type="submit" className="btn btn-gold w-100" disabled={saving}>
                   <i className="bi bi-person-plus me-2" />
                   {memberForm.id ? 'Cập nhật thành viên' : 'Thêm thành viên'}
@@ -1388,6 +1613,51 @@ export default function AdminPage({ content, reloadContent }) {
                   />
                 </div>
 
+                {/* Soft Checklist Reminder for Show */}
+                {(!showForm.posterUrl.trim() ||
+                  !showForm.date ||
+                  !showForm.time.trim() ||
+                  !showForm.ticketPrice.trim()) && (
+                  <div
+                    className="p-2 px-3 rounded-3 small mb-3"
+                    style={{
+                      background: 'rgba(247, 198, 94, 0.06)',
+                      border: '1px solid rgba(247, 198, 94, 0.22)'
+                    }}
+                  >
+                    <div className="text-gold fw-semibold mb-1" style={{ fontSize: '0.78rem' }}>
+                      <i className="bi bi-lightbulb me-1" />
+                      Gợi ý thông tin Show diễn trước khi lưu:
+                    </div>
+                    <ul className="list-unstyled mb-0 text-stage-muted" style={{ fontSize: '0.78rem' }}>
+                      {!showForm.posterUrl.trim() && (
+                        <li>
+                          <i className="bi bi-dot text-warning me-1" />
+                          Chưa có Poster đêm diễn
+                        </li>
+                      )}
+                      {!showForm.date && (
+                        <li>
+                          <i className="bi bi-dot text-warning me-1" />
+                          Chưa chọn ngày diễn
+                        </li>
+                      )}
+                      {!showForm.time.trim() && (
+                        <li>
+                          <i className="bi bi-dot text-warning me-1" />
+                          Chưa nhập giờ diễn
+                        </li>
+                      )}
+                      {!showForm.ticketPrice.trim() && (
+                        <li>
+                          <i className="bi bi-dot text-warning me-1" />
+                          Chưa nhập giá vé
+                        </li>
+                      )}
+                    </ul>
+                  </div>
+                )}
+
                 <button type="submit" className="btn btn-gold w-100" disabled={saving}>
                   <i className="bi bi-calendar-plus me-2" />
                   {showForm.id ? 'Cập nhật show diễn' : 'Thêm show diễn'}
@@ -1603,7 +1873,7 @@ export default function AdminPage({ content, reloadContent }) {
                       <div>
                         <div className="d-flex align-items-center gap-2 mb-1">
                           <span className="status-pill status-pill--gold">
-                            {track.audioUrl ? 'Audio URL' : track.mode}
+                            {getSafeAudioUrl(track.audioUrl) ? 'Audio URL' : track.mode}
                           </span>
                           <span className="font-mono small text-stage-muted">
                             {track.bpm} BPM · {track.duration}
@@ -1740,9 +2010,9 @@ export default function AdminPage({ content, reloadContent }) {
 
             <div className="col-lg-7">
               <div className="stage-card p-4">
-                <div className="d-flex justify-content-between align-items-center mb-3">
+                <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
                   <h3 className="font-display fs-3 text-ivory mb-0">
-                    Yêu cầu Booking ({bookings.length})
+                    Yêu cầu Booking ({filteredBookings.length}/{bookings.length})
                   </h3>
                   <button
                     type="button"
@@ -1755,45 +2025,105 @@ export default function AdminPage({ content, reloadContent }) {
                   </button>
                 </div>
 
+                {/* Status Filter Pills + Search */}
+                <div className="d-flex flex-column gap-2 mb-3">
+                  <div className="stage-filter-pills">
+                    {BOOKING_FILTER_PILLS.map((pill) => {
+                      const count =
+                        pill.key === 'all'
+                          ? bookings.length
+                          : bookings.filter((b) => (b.status || 'new') === pill.key).length;
+                      return (
+                        <button
+                          key={pill.key}
+                          type="button"
+                          className={`stage-filter-btn ${
+                            bookingStatusFilter === pill.key ? 'active' : ''
+                          }`}
+                          onClick={() => setBookingStatusFilter(pill.key)}
+                        >
+                          {pill.label} ({count})
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="input-group input-group-sm">
+                    <span
+                      className="input-group-text"
+                      style={{
+                        background: '#121217',
+                        borderColor: 'rgba(247,244,238,0.15)',
+                        color: '#f7c65e'
+                      }}
+                    >
+                      <i className="bi bi-search" />
+                    </span>
+                    <input
+                      type="search"
+                      className="form-control"
+                      placeholder="Tìm nhanh theo tên khách, số điện thoại, nội dung..."
+                      value={bookingSearch}
+                      onChange={(e) => setBookingSearch(e.target.value)}
+                    />
+                  </div>
+                </div>
+
                 {loadingBookings ? (
                   <div className="text-center py-4 text-stage-muted">
                     <div className="spinner-border text-warning mb-2" role="status" />
                     <div className="small">Đang tải danh sách booking...</div>
                   </div>
-                ) : bookings.length === 0 ? (
-                  <p className="text-stage-muted mb-0">Chưa có yêu cầu booking nào.</p>
+                ) : filteredBookings.length === 0 ? (
+                  <p className="text-stage-muted mb-0">
+                    {bookings.length === 0
+                      ? 'Chưa có yêu cầu booking nào.'
+                      : 'Không có booking nào khớp với bộ lọc hiện tại.'}
+                  </p>
                 ) : (
-                  <div className="table-responsive">
-                    <table className="table table-stage align-middle">
-                      <thead>
-                        <tr>
-                          <th>Khách hàng</th>
-                          <th>Loại / Ngày</th>
-                          <th>Trạng thái</th>
-                          <th className="text-end">Thao tác</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {bookings.map((b) => (
-                          <tr key={b.id}>
-                            <td>
+                  <div className="d-flex flex-column gap-3">
+                    {filteredBookings.map((b) => {
+                      const noteValue =
+                        bookingNotes[b.id] !== undefined
+                          ? bookingNotes[b.id]
+                          : b.internalNote ?? b.adminNote ?? '';
+                      const isSavingThis = savingBookingId === b.id;
+
+                      return (
+                        <div
+                          key={b.id}
+                          className="p-3 rounded-3"
+                          style={{
+                            background: 'rgba(255,255,255,0.03)',
+                            border: '1px solid rgba(247,244,238,0.09)'
+                          }}
+                        >
+                          <div className="d-flex flex-column flex-sm-row justify-content-between align-items-sm-start gap-2 mb-2">
+                            <div>
                               <div className="fw-semibold text-ivory">{b.name}</div>
-                              <div className="small text-stage-muted">{b.email}</div>
-                              {b.phone && <div className="small text-gold">{b.phone}</div>}
-                            </td>
-                            <td>
-                              <div className="small text-ivory">{b.bookingType || b.eventType}</div>
-                              <div className="small text-stage-muted font-mono">
+                              <div className="small text-stage-muted">
+                                {b.email}
+                                {b.phone ? (
+                                  <>
+                                    {' · '}
+                                    <span className="text-gold">{b.phone}</span>
+                                  </>
+                                ) : null}
+                              </div>
+                              <div className="small text-stage-muted font-mono mt-1">
+                                <span className="text-ivory">{b.bookingType || b.eventType}</span>
+                                {' · '}
                                 {b.eventDate || 'Chưa chọn ngày'}
                               </div>
-                            </td>
-                            <td>
+                            </div>
+
+                            <div className="d-flex align-items-center gap-2 flex-shrink-0">
                               <select
                                 className="form-select form-select-sm"
+                                style={{ minWidth: '142px' }}
                                 value={b.status || 'new'}
-                                onChange={(e) =>
-                                  handleBookingStatusChange(b.id, e.target.value)
-                                }
+                                disabled={isSavingThis}
+                                onChange={(e) => handleBookingStatusChange(b, e.target.value)}
                               >
                                 {BOOKING_STATUS_OPTIONS.map((opt) => (
                                   <option key={opt.value} value={opt.value}>
@@ -1801,31 +2131,62 @@ export default function AdminPage({ content, reloadContent }) {
                                   </option>
                                 ))}
                               </select>
-                            </td>
-                            <td className="text-end">
-                              <div className="d-inline-flex gap-1">
-                                <button
-                                  type="button"
-                                  className="btn btn-stage-outline btn-sm"
-                                  title="Xem chi tiết"
-                                  onClick={() => setSelectedBooking(b)}
-                                >
-                                  <i className="bi bi-eye" />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-outline-danger btn-sm"
-                                  title="Xóa"
-                                  onClick={() => handleDeleteBooking(b)}
-                                >
-                                  <i className="bi bi-trash" />
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                              <button
+                                type="button"
+                                className="btn btn-stage-outline btn-sm"
+                                title="Xem chi tiết"
+                                onClick={() => setSelectedBooking(b)}
+                              >
+                                <i className="bi bi-eye" />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-outline-danger btn-sm"
+                                title="Xóa"
+                                onClick={() => handleDeleteBooking(b)}
+                              >
+                                <i className="bi bi-trash" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {b.message && (
+                            <div className="small text-stage-muted p-2 rounded-2 bg-black bg-opacity-25 mb-2">
+                              {b.message}
+                            </div>
+                          )}
+
+                          <div className="mt-2">
+                            <label className="form-label small text-gold mb-1" style={{ fontSize: '0.76rem' }}>
+                              Ghi chú nội bộ
+                            </label>
+                            <div className="d-flex flex-column flex-sm-row gap-2 align-items-stretch align-items-sm-end">
+                              <textarea
+                                rows="2"
+                                className="form-control form-control-sm"
+                                placeholder="Ghi chú nội bộ của ekip Hosana Studio..."
+                                value={noteValue}
+                                onChange={(e) =>
+                                  setBookingNotes((prev) => ({
+                                    ...prev,
+                                    [b.id]: e.target.value
+                                  }))
+                                }
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-stage-outline btn-sm flex-shrink-0"
+                                disabled={isSavingThis}
+                                onClick={() => handleSaveBookingNote(b)}
+                              >
+                                <i className="bi bi-journal-check text-gold me-1" />
+                                {isSavingThis ? 'Đang lưu...' : 'Lưu ghi chú'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1834,12 +2195,126 @@ export default function AdminPage({ content, reloadContent }) {
         )}
 
         {/* TAB 7: ADMIN ACCOUNTS */}
-        {activeTab === 'admins' && <AdminAccountManager />}
+        {activeTab === 'admins' && !isEditor && (
+          <Suspense fallback={<StageSpinner label="Đang tải quản lý tài khoản..." />}>
+            <AdminAccountManager />
+          </Suspense>
+        )}
       </div>
 
       {/* Global Cloudinary Library Modal */}
       {mediaModalOpen && (
-        <CloudinaryPicker onClose={() => setMediaModalOpen(false)} />
+        <Suspense
+          fallback={
+            <div className="stage-modal-backdrop">
+              <div className="stage-modal-dialog p-5 text-center">
+                <div className="spinner-border text-warning mb-2" role="status" />
+                <div className="small text-stage-muted">Đang mở thư viện Cloudinary...</div>
+              </div>
+            </div>
+          }
+        >
+          <CloudinaryPicker onClose={() => setMediaModalOpen(false)} />
+        </Suspense>
+      )}
+
+      {/* Import JSON Dry-Run Preview Modal */}
+      {importPreview && (
+        <div
+          className="stage-modal-backdrop"
+          onClick={() => !importingJson && setImportPreview(null)}
+        >
+          <div
+            className="stage-modal-dialog p-4"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Xem trước dữ liệu nhập JSON"
+          >
+            <div className="d-flex justify-content-between align-items-start mb-3">
+              <div>
+                <span className="stage-kicker mb-2">XEM TRƯỚC NHẬP JSON (DRY-RUN)</span>
+                <h3 className="font-display fs-2 text-ivory mb-0">
+                  Xác nhận ghi đè dữ liệu CMS
+                </h3>
+                <div className="small text-stage-muted font-mono mt-1">
+                  Tệp: {importPreview.fileName}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-stage-outline btn-sm"
+                disabled={importingJson}
+                onClick={() => setImportPreview(null)}
+              >
+                <i className="bi bi-x-lg" />
+              </button>
+            </div>
+
+            <div
+              className="alert small py-2 mb-3"
+              style={{
+                background: 'rgba(239, 43, 79, 0.12)',
+                border: '1px solid rgba(239, 43, 79, 0.38)',
+                color: '#f7f4ee'
+              }}
+            >
+              <i className="bi bi-exclamation-triangle-fill text-crimson me-2" />
+              Thao tác này sẽ ghi đè dữ liệu hiện tại trên máy chủ theo số lượng dưới đây.
+            </div>
+
+            <div className="table-responsive mb-4">
+              <table className="table table-stage table-sm align-middle mb-0">
+                <thead>
+                  <tr>
+                    <th>Danh mục</th>
+                    <th className="text-end">Hiện tại</th>
+                    <th className="text-end">Sẽ nhập (JSON)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[
+                    { key: 'members', label: 'Thành viên Band' },
+                    { key: 'instruments', label: 'Nhạc cụ' },
+                    { key: 'shows', label: 'Show diễn' },
+                    { key: 'audio', label: 'Bản thu âm' },
+                    { key: 'bookings', label: 'Yêu cầu Booking' }
+                  ].map((row) => (
+                    <tr key={row.key}>
+                      <td className="text-ivory">{row.label}</td>
+                      <td className="text-end font-mono text-stage-muted">
+                        {importPreview.currentCounts?.[row.key] ?? 0}
+                      </td>
+                      <td className="text-end font-mono text-gold fw-semibold">
+                        {importPreview.incomingCounts?.[row.key] ?? 0}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="d-flex justify-content-end gap-2">
+              <button
+                type="button"
+                className="btn btn-stage-outline btn-sm"
+                disabled={importingJson}
+                onClick={() => setImportPreview(null)}
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                className="btn btn-crimson btn-sm"
+                disabled={importingJson || saving}
+                onClick={handleConfirmImport}
+              >
+                <i className="bi bi-check2-circle me-1" />
+                {importingJson ? 'Đang ghi đè...' : 'Xác nhận ghi đè'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Booking Detail Modal */}
@@ -1894,6 +2369,34 @@ export default function AdminPage({ content, reloadContent }) {
             </div>
             <div className="p-3 rounded-3 bg-black bg-opacity-50 text-ivory small mb-3">
               {selectedBooking.message}
+            </div>
+            <div className="mb-3">
+              <label className="form-label small text-gold">Ghi chú nội bộ</label>
+              <textarea
+                rows="3"
+                className="form-control form-control-sm mb-2"
+                placeholder="Nhập ghi chú nội bộ..."
+                value={
+                  bookingNotes[selectedBooking.id] !== undefined
+                    ? bookingNotes[selectedBooking.id]
+                    : selectedBooking.internalNote ?? selectedBooking.adminNote ?? ''
+                }
+                onChange={(e) =>
+                  setBookingNotes((prev) => ({
+                    ...prev,
+                    [selectedBooking.id]: e.target.value
+                  }))
+                }
+              />
+              <button
+                type="button"
+                className="btn btn-gold btn-sm"
+                disabled={savingBookingId === selectedBooking.id}
+                onClick={() => handleSaveBookingNote(selectedBooking)}
+              >
+                <i className="bi bi-journal-check me-1" />
+                {savingBookingId === selectedBooking.id ? 'Đang lưu...' : 'Lưu ghi chú'}
+              </button>
             </div>
             <div className="text-end">
               <button

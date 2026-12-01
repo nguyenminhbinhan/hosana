@@ -13,6 +13,8 @@ router.get('/health', (_req, res) => {
     status: 'healthy',
     service: 'hosana-studio-api',
     storage: env.db.enabled ? 'tidb' : 'json',
+    version: '1.0.0',
+    uptimeSeconds: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
   });
 });

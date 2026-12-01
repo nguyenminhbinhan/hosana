@@ -19,7 +19,7 @@ import {
   updateShow,
   updateStory,
 } from '../controllers/content.controller.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
 import {
   validateAudio,
   validateContact,
@@ -36,7 +36,13 @@ const router = Router();
 router.get('/', getContent);
 
 router.get('/export', requireAuth, exportContent);
-router.post('/import', requireAuth, validateImport, importContent);
+router.post(
+  '/import',
+  requireAuth,
+  requireRole('super_admin'),
+  validateImport,
+  importContent
+);
 
 router.put('/home', requireAuth, validateHome, updateHome);
 router.put('/band/story', requireAuth, validateStory, updateStory);

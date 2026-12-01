@@ -8,7 +8,7 @@ import {
   logout,
   updateAdmin,
 } from '../controllers/auth.controller.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
 import { loginLimiter } from '../middleware/security.js';
 import {
   validateAdminCreate,
@@ -22,9 +22,21 @@ router.post('/login', loginLimiter, validateLogin, login);
 router.post('/logout', logout);
 router.get('/me', requireAuth, getMe);
 
-router.get('/admins', requireAuth, listAdmins);
-router.post('/admins', requireAuth, validateAdminCreate, createAdmin);
-router.put('/admins/:id', requireAuth, validateAdminUpdate, updateAdmin);
-router.delete('/admins/:id', requireAuth, deleteAdmin);
+router.get('/admins', requireAuth, requireRole('super_admin'), listAdmins);
+router.post(
+  '/admins',
+  requireAuth,
+  requireRole('super_admin'),
+  validateAdminCreate,
+  createAdmin
+);
+router.put(
+  '/admins/:id',
+  requireAuth,
+  requireRole('super_admin'),
+  validateAdminUpdate,
+  updateAdmin
+);
+router.delete('/admins/:id', requireAuth, requireRole('super_admin'), deleteAdmin);
 
 export default router;

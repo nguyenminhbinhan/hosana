@@ -1,7 +1,12 @@
 import path from 'node:path';
 import multer from 'multer';
+import env from '../config/env.js';
+import { isValidCloudinaryPublicId } from '../services/cloudinary.service.js';
 import { validateDatabaseStructure } from '../services/storage.service.js';
-import { isValidUrlOrEmpty } from '../utils/url.js';
+import {
+  isValidHttpsOrRelativeUrlOrEmpty,
+  isValidUrlOrEmpty,
+} from '../utils/url.js';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -91,6 +96,7 @@ export function validateLogin(req, res, next) {
 }
 
 const USERNAME_REGEX = /^[a-zA-Z0-9_.-]{3,40}$/;
+const VALID_ADMIN_ROLES = new Set(['super_admin', 'editor']);
 
 export function validateAdminCreate(req, res, next) {
   const body = req.body || {};
@@ -98,6 +104,10 @@ export function validateAdminCreate(req, res, next) {
   const password = typeof body.password === 'string' ? body.password : '';
   const displayName =
     typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : '';
+  const role =
+    body.role === undefined || body.role === null || body.role === ''
+      ? 'editor'
+      : String(body.role).trim();
 
   if (!USERNAME_REGEX.test(username)) {
     return validationFailure(
@@ -108,11 +118,18 @@ export function validateAdminCreate(req, res, next) {
   if (password.length < 8 || password.length > 128) {
     return validationFailure(res, 'Mật khẩu mới phải có độ dài từ 8 đến 128 ký tự.');
   }
+  if (!VALID_ADMIN_ROLES.has(role)) {
+    return validationFailure(
+      res,
+      'Vai trò quản trị phải là "super_admin" hoặc "editor".'
+    );
+  }
 
   req.validatedBody = {
     username,
     password,
     displayName: displayName || username,
+    role,
   };
   next();
 }
@@ -130,6 +147,9 @@ export function validateAdminUpdate(req, res, next) {
     typeof body.currentPassword === 'string' ? body.currentPassword : '';
   const displayName =
     typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : '';
+  const hasRole =
+    body.role !== undefined && body.role !== null && String(body.role).trim() !== '';
+  const role = hasRole ? String(body.role).trim() : undefined;
 
   if (!USERNAME_REGEX.test(username)) {
     return validationFailure(
@@ -146,12 +166,19 @@ export function validateAdminUpdate(req, res, next) {
       'Vui lòng nhập mật khẩu quản trị hiện tại để xác nhận thay đổi.'
     );
   }
+  if (hasRole && !VALID_ADMIN_ROLES.has(role)) {
+    return validationFailure(
+      res,
+      'Vai trò quản trị phải là "super_admin" hoặc "editor".'
+    );
+  }
 
   req.validatedBody = {
     username,
     displayName: displayName || username,
     newPassword,
     currentPassword,
+    ...(hasRole ? { role } : {}),
   };
   next();
 }
@@ -473,8 +500,11 @@ export function validateAudio(req, res, next) {
     return validationFailure(res, 'BPM phải nằm trong khoảng 30 – 260.');
   }
 
-  if (!isValidUrlOrEmpty(body.audioUrl) || !isValidUrlOrEmpty(body.coverUrl)) {
-    return validationFailure(res, 'URL audio hoặc ảnh bìa không hợp lệ.');
+  if (!isValidHttpsOrRelativeUrlOrEmpty(body.audioUrl) || !isValidUrlOrEmpty(body.coverUrl)) {
+    return validationFailure(
+      res,
+      'URL audio phải dùng https:// hoặc đường dẫn nội bộ /..., và URL ảnh bìa phải hợp lệ.'
+    );
   }
 
   const keyVal = isNonEmptyString(body.key)
@@ -591,32 +621,82 @@ const VALID_BOOKING_STATUS = new Set([
 
 export function validateBookingStatus(req, res, next) {
   const body = req.body || {};
-  if (!isNonEmptyString(body.status) || !VALID_BOOKING_STATUS.has(body.status.trim())) {
+  const hasStatus = body.status !== undefined;
+  const hasInternalNote = body.internalNote !== undefined;
+
+  if (!hasStatus && !hasInternalNote) {
     return validationFailure(
       res,
-      'Trạng thái booking không hợp lệ.'
+      'Vui lòng cung cấp trạng thái hoặc ghi chú nội bộ để cập nhật.'
     );
   }
 
-  req.validatedBody = {
-    status: body.status.trim(),
-    ...(typeof body.adminNote === 'string'
-      ? { adminNote: body.adminNote.trim().slice(0, 1000) }
-      : {}),
-  };
+  const validated = {};
+
+  if (hasStatus) {
+    if (!isNonEmptyString(body.status) || !VALID_BOOKING_STATUS.has(body.status.trim())) {
+      return validationFailure(res, 'Trạng thái booking không hợp lệ.');
+    }
+    validated.status = body.status.trim();
+  }
+
+  if (hasInternalNote) {
+    if (typeof body.internalNote !== 'string') {
+      return validationFailure(res, 'Ghi chú nội bộ phải là chuỗi văn bản.');
+    }
+    validated.internalNote = body.internalNote.trim().slice(0, 1000);
+  }
+
+  if (typeof body.adminNote === 'string') {
+    validated.adminNote = body.adminNote.trim().slice(0, 1000);
+  }
+
+  req.validatedBody = validated;
   next();
 }
 
 export function validateImport(req, res, next) {
   const payload = req.body;
-  const candidate =
-    payload && typeof payload === 'object' && !Array.isArray(payload) && payload.data
-      ? payload.data
-      : payload;
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    delete payload.admins;
+  }
+  const hasNestedData =
+    payload &&
+    typeof payload === 'object' &&
+    !Array.isArray(payload) &&
+    payload.data !== undefined;
+  const candidate = hasNestedData ? payload.data : payload;
+  if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+    delete candidate.admins;
+  }
   const errMsg = validateDatabaseStructure(candidate);
   if (errMsg) {
     return validationFailure(res, errMsg);
   }
+  next();
+}
+
+export function validateMediaDelete(req, res, next) {
+  const rawPublicId = req.body?.publicId ?? req.query?.publicId;
+  const rawForce = req.body?.force ?? req.query?.force;
+
+  if (typeof rawPublicId !== 'string') {
+    return validationFailure(res, 'Thiếu hoặc sai định dạng publicId.');
+  }
+
+  const folderPrefix = `${env.cloudinary.folder}/`;
+
+  if (!isValidCloudinaryPublicId(rawPublicId)) {
+    return validationFailure(
+      res,
+      `publicId không hợp lệ. Phải bắt đầu bằng "${folderPrefix}" và chỉ chứa chữ cái, số, /, _, -.`
+    );
+  }
+
+  req.validatedMediaDelete = {
+    publicId: rawPublicId,
+    force: rawForce === true || rawForce === 'true',
+  };
   next();
 }
 

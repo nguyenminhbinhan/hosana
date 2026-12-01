@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import audioEngine from '../services/audioEngine';
-import { getSafeUrl } from '../utils/safeUrl';
+import { getSafeAudioUrl, getSafeUrl } from '../utils/safeUrl';
 
 const MODE_LABELS = {
   ambient: 'Ambient Stage',
@@ -9,6 +9,14 @@ const MODE_LABELS = {
   piano: 'Grand Piano',
   synth: 'Analog Synth'
 };
+
+function formatTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
+  const total = Math.floor(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 export default function AudioPage({ content }) {
   const canvasRef = useRef(null);
@@ -60,7 +68,11 @@ export default function AudioPage({ content }) {
 
         ctx.fillStyle = grad;
         ctx.beginPath();
-        ctx.roundRect(x, y, barWidth, barHeight, 4);
+        if (typeof ctx.roundRect === 'function') {
+          ctx.roundRect(x, y, barWidth, barHeight, 4);
+        } else {
+          ctx.rect(x, y, barWidth, barHeight);
+        }
         ctx.fill();
       }
 
@@ -73,6 +85,15 @@ export default function AudioPage({ content }) {
       window.removeEventListener('resize', resize);
     };
   }, []);
+
+  const activeHasRealAudio = Boolean(activeTrack && getSafeAudioUrl(activeTrack.audioUrl || ''));
+  const isActiveTrackCurrent = Boolean(
+    activeTrack && audioState.currentTrackId === activeTrack.id
+  );
+  const isActiveTrackPlaying = Boolean(isActiveTrackCurrent && audioState.isPlayingTrack);
+  const currentTime = isActiveTrackCurrent ? audioState.progress?.currentTime || 0 : 0;
+  const duration = isActiveTrackCurrent ? audioState.progress?.duration || 0 : 0;
+  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
   return (
     <div className="stage-section">
@@ -108,20 +129,25 @@ export default function AudioPage({ content }) {
             <div className="row g-4 align-items-center">
               <div className="col-lg-5 d-flex align-items-center gap-3 gap-sm-4">
                 <div
-                  className={`vinyl-disc ${
-                    audioState.isPlayingTrack && audioState.currentTrackId === activeTrack.id
-                      ? 'is-spinning'
-                      : ''
-                  }`}
+                  className={`vinyl-disc ${isActiveTrackPlaying ? 'is-spinning' : ''}`}
                 >
                   <img
                     src={getSafeUrl(activeTrack.coverUrl) || '/logo.jpg'}
                     alt={activeTrack.title}
                   />
                 </div>
-                <div className="overflow-hidden">
-                  <span className="status-pill status-pill--gold mb-2">
-                    {activeTrack.audioUrl ? 'Bản thu trực tiếp' : 'Web Audio Synth'}
+                <div className="overflow-hidden flex-grow-1">
+                  <span
+                    className={`status-pill mb-2 ${
+                      activeHasRealAudio ? 'status-pill--upcoming' : 'status-pill--gold'
+                    }`}
+                  >
+                    <i
+                      className={`bi ${
+                        activeHasRealAudio ? 'bi-vinyl-fill' : 'bi-cpu'
+                      }`}
+                    />
+                    {activeHasRealAudio ? 'Bản thu thực tế' : 'Âm thanh mô phỏng Studio'}
                   </span>
                   <h2 className="font-display fs-2 text-ivory mb-1 text-truncate">
                     {activeTrack.title}
@@ -136,28 +162,51 @@ export default function AudioPage({ content }) {
                     {activeTrack.bpm && <span>· {activeTrack.bpm} BPM</span>}
                     {activeTrack.key && <span>· Key {activeTrack.key}</span>}
                   </div>
-                  <div className="d-flex gap-2">
+
+                  {/* Live progress & seek bar for real audio files */}
+                  {activeHasRealAudio && (
+                    <div className="mb-3">
+                      <input
+                        type="range"
+                        className="stage-range-slider"
+                        min={0}
+                        max={duration > 0 ? duration : 100}
+                        step={0.1}
+                        value={isActiveTrackCurrent && duration > 0 ? currentTime : 0}
+                        disabled={!isActiveTrackCurrent || duration <= 0}
+                        onChange={(e) => audioEngine.seekTo(Number(e.target.value))}
+                        style={{
+                          background: `linear-gradient(90deg, #f7c65e ${progressPct}%, rgba(247,244,238,0.14) ${progressPct}%)`
+                        }}
+                        aria-label="Thanh tua tiến trình bản thu"
+                      />
+                      <div className="d-flex justify-content-between font-mono small text-stage-muted mt-1" style={{ fontSize: '0.75rem' }}>
+                        <span className="text-gold">{formatTime(currentTime)}</span>
+                        <span>
+                          {duration > 0 ? formatTime(duration) : activeTrack.duration || '00:00'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="d-flex flex-wrap gap-2">
                     <button
                       type="button"
-                      className={`btn btn-sm ${
-                        audioState.isPlayingTrack && audioState.currentTrackId === activeTrack.id
-                          ? 'btn-crimson'
-                          : 'btn-gold'
-                      }`}
+                      className={`btn btn-sm ${isActiveTrackPlaying ? 'btn-crimson' : 'btn-gold'}`}
                       onClick={() => audioEngine.toggleTrack(activeTrack)}
                     >
                       <i
                         className={`bi ${
-                          audioState.isPlayingTrack && audioState.currentTrackId === activeTrack.id
-                            ? 'bi-pause-fill'
-                            : 'bi-play-fill'
+                          isActiveTrackPlaying ? 'bi-pause-fill' : 'bi-play-fill'
                         } me-1`}
                       />
-                      {audioState.isPlayingTrack && audioState.currentTrackId === activeTrack.id
+                      {isActiveTrackPlaying
                         ? 'Tạm dừng'
-                        : 'Phát ngay'}
+                        : isActiveTrackCurrent
+                          ? 'Tiếp tục'
+                          : 'Phát ngay'}
                     </button>
-                    {audioState.isPlayingTrack && (
+                    {isActiveTrackCurrent && (
                       <button
                         type="button"
                         className="btn btn-stage-outline btn-sm"
@@ -190,6 +239,7 @@ export default function AudioPage({ content }) {
         ) : (
           <div className="row g-3">
             {tracks.map((track, idx) => {
+              const hasRealAudio = Boolean(getSafeAudioUrl(track.audioUrl || ''));
               const isCurrent = audioState.currentTrackId === track.id;
               const isPlaying = isCurrent && audioState.isPlayingTrack;
 
@@ -219,9 +269,18 @@ export default function AudioPage({ content }) {
                             {String(idx + 1).padStart(2, '0')}
                           </span>
                           <h3 className="font-display fs-4 text-ivory mb-0">{track.title}</h3>
-                          <span className="status-pill status-pill--gold">
-                            {track.audioUrl ? 'Audio File' : MODE_LABELS[track.mode] || 'Synth'}
+                          <span
+                            className={`status-pill ${
+                              hasRealAudio ? 'status-pill--upcoming' : 'status-pill--gold'
+                            }`}
+                          >
+                            {hasRealAudio ? 'Bản thu thực tế' : 'Âm thanh mô phỏng Studio'}
                           </span>
+                          {!hasRealAudio && track.mode && (
+                            <span className="status-pill status-pill--past">
+                              {MODE_LABELS[track.mode] || track.mode}
+                            </span>
+                          )}
                         </div>
                         <div className="small text-stage-muted mt-1">
                           {track.artist || 'Hosana Studio'}
@@ -233,7 +292,22 @@ export default function AudioPage({ content }) {
                     <div className="d-flex align-items-center gap-3 font-mono small text-stage-muted flex-shrink-0">
                       {track.key && <span className="text-ivory">Key {track.key}</span>}
                       {track.bpm && <span>{track.bpm} BPM</span>}
-                      <span className="text-gold">{track.duration || '04:00'}</span>
+                      <span className="text-gold">
+                        {isCurrent && hasRealAudio && audioState.progress?.duration > 0
+                          ? `${formatTime(audioState.progress.currentTime)} / ${formatTime(audioState.progress.duration)}`
+                          : track.duration || '04:00'}
+                      </span>
+                      {isCurrent && (
+                        <button
+                          type="button"
+                          className="btn btn-stage-outline btn-sm py-1 px-2"
+                          onClick={() => audioEngine.stopTrack()}
+                          title="Dừng phát"
+                          aria-label={`Dừng ${track.title}`}
+                        >
+                          <i className="bi bi-stop-fill" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

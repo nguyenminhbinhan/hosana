@@ -421,6 +421,20 @@ async function requestWithFallback(paths, options = {}) {
   throw lastError;
 }
 
+function withExpectedVersion(payload, expectedVersion) {
+  const resolved =
+    expectedVersion !== undefined && expectedVersion !== null
+      ? expectedVersion
+      : payload?.expectedVersion;
+  if (resolved === undefined || resolved === null) {
+    return payload;
+  }
+  return {
+    ...(payload || {}),
+    expectedVersion: resolved
+  };
+}
+
 export const api = {
   // Public Content
   async getContent() {
@@ -428,6 +442,8 @@ export const api = {
     return {
       ...DEFAULT_CONTENT,
       ...data,
+      version: data?.version ?? null,
+      updatedAt: data?.updatedAt || null,
       home: { ...DEFAULT_CONTENT.home, ...(data?.home || {}) },
       band: {
         story: { ...DEFAULT_CONTENT.band.story, ...(data?.band?.story || {}) },
@@ -486,14 +502,17 @@ export const api = {
   },
 
   // CMS Content Updates
-  updateHome(payload) {
-    return request('/content/home', { method: 'PUT', body: payload });
+  updateHome(payload, expectedVersion) {
+    return request('/content/home', {
+      method: 'PUT',
+      body: withExpectedVersion(payload, expectedVersion)
+    });
   },
 
-  updateStory(payload) {
+  updateStory(payload, expectedVersion) {
     return requestWithFallback(['/content/band/story', '/content/story'], {
       method: 'PUT',
-      body: payload
+      body: withExpectedVersion(payload, expectedVersion)
     });
   },
 
@@ -504,10 +523,10 @@ export const api = {
       body: payload
     });
   },
-  updateMember(id, payload) {
+  updateMember(id, payload, expectedVersion) {
     return requestWithFallback([`/content/band/members/${id}`, `/members/${id}`], {
       method: 'PUT',
-      body: payload
+      body: withExpectedVersion(payload, expectedVersion)
     });
   },
   deleteMember(id) {
@@ -523,10 +542,10 @@ export const api = {
       body: payload
     });
   },
-  updateInstrument(id, payload) {
+  updateInstrument(id, payload, expectedVersion) {
     return requestWithFallback([`/content/instruments/${id}`, `/instruments/${id}`], {
       method: 'PUT',
-      body: payload
+      body: withExpectedVersion(payload, expectedVersion)
     });
   },
   deleteInstrument(id) {
@@ -542,10 +561,10 @@ export const api = {
       body: payload
     });
   },
-  updateShow(id, payload) {
+  updateShow(id, payload, expectedVersion) {
     return requestWithFallback([`/content/shows/${id}`, `/shows/${id}`], {
       method: 'PUT',
-      body: payload
+      body: withExpectedVersion(payload, expectedVersion)
     });
   },
   deleteShow(id) {
@@ -561,10 +580,10 @@ export const api = {
       body: payload
     });
   },
-  updateAudio(id, payload) {
+  updateAudio(id, payload, expectedVersion) {
     return requestWithFallback([`/content/audio/${id}`, `/audio/${id}`], {
       method: 'PUT',
-      body: payload
+      body: withExpectedVersion(payload, expectedVersion)
     });
   },
   deleteAudio(id) {
@@ -574,23 +593,33 @@ export const api = {
   },
 
   // Contact
-  updateContact(payload) {
-    return request('/content/contact', { method: 'PUT', body: payload });
+  updateContact(payload, expectedVersion) {
+    return request('/content/contact', {
+      method: 'PUT',
+      body: withExpectedVersion(payload, expectedVersion)
+    });
   },
 
   // Bookings
   createBooking(payload) {
     return request('/bookings', { method: 'POST', body: payload });
   },
-  async getBookings() {
-    const data = await request('/bookings');
+  async getBookings(params = {}) {
+    const query = new URLSearchParams();
+    if (params.status && params.status !== 'all') query.set('status', params.status);
+    if (params.search && params.search.trim()) query.set('search', params.search.trim());
+    const qs = query.toString() ? `?${query.toString()}` : '';
+    const data = await request(`/bookings${qs}`);
     return Array.isArray(data) ? data : data?.bookings || data?.items || [];
   },
-  updateBookingStatus(id, status) {
+  updateBooking(id, payload) {
     return requestWithFallback([`/bookings/${id}/status`, `/bookings/${id}`], {
       method: 'PATCH',
-      body: { status }
+      body: payload
     });
+  },
+  updateBookingStatus(id, status) {
+    return this.updateBooking(id, { status });
   },
   deleteBooking(id) {
     return request(`/bookings/${id}`, { method: 'DELETE' });
@@ -600,8 +629,9 @@ export const api = {
   exportContent() {
     return requestWithFallback(['/content/export', '/export']);
   },
-  importContent(payload) {
-    return requestWithFallback(['/content/import', '/import'], {
+  importContent(payload, { dryRun = false } = {}) {
+    const suffix = dryRun ? '?dryRun=true' : '';
+    return requestWithFallback([`/content/import${suffix}`, `/import${suffix}`], {
       method: 'POST',
       body: payload
     });
@@ -641,6 +671,13 @@ export const api = {
       publicId: res?.public_id || res?.publicId || '',
       url: res?.secure_url || res?.url || ''
     };
+  },
+
+  deleteMedia(publicId, force = false) {
+    return request('/media', {
+      method: 'DELETE',
+      body: { publicId, force: Boolean(force) }
+    });
   }
 };
 

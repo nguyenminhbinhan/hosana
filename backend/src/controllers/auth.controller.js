@@ -74,12 +74,16 @@ function buildCookieOptions() {
   };
 }
 
+function normalizeRole(role) {
+  return role === 'super_admin' ? 'super_admin' : 'editor';
+}
+
 function sanitizeAdmin(admin) {
   return {
     id: admin.id,
     username: admin.username,
     displayName: admin.displayName || admin.username,
-    role: admin.role || 'admin',
+    role: normalizeRole(admin.role),
     createdAt: admin.createdAt || null,
     updatedAt: admin.updatedAt || null,
   };
@@ -90,7 +94,7 @@ function signAdminToken(admin) {
     id: admin.id,
     username: admin.username,
     displayName: admin.displayName || admin.username,
-    role: admin.role || 'admin',
+    role: normalizeRole(admin.role),
   };
   return jwt.sign(payload, env.jwt.secret, {
     algorithm: 'HS256',
@@ -180,7 +184,7 @@ export async function listAdmins(_req, res, next) {
 
 export async function createAdmin(req, res, next) {
   try {
-    const { username, password, displayName } = req.validatedBody;
+    const { username, password, displayName, role } = req.validatedBody;
     let createdAdmin;
 
     await updateDatabase((db) => {
@@ -199,7 +203,7 @@ export async function createAdmin(req, res, next) {
         id: `adm-${crypto.randomUUID().slice(0, 8)}`,
         username,
         displayName,
-        role: 'admin',
+        role: normalizeRole(role),
         passwordHash: hashScryptPassword(password),
         createdAt: now,
         updatedAt: now,
@@ -220,7 +224,7 @@ export async function createAdmin(req, res, next) {
 export async function updateAdmin(req, res, next) {
   try {
     const { id } = req.params;
-    const { username, displayName, newPassword, currentPassword } = req.validatedBody;
+    const { username, displayName, newPassword, currentPassword, role } = req.validatedBody;
     let updatedAdmin;
     let updatedSelf = false;
 
@@ -250,12 +254,26 @@ export async function updateAdmin(req, res, next) {
       }
 
       const target = admins[targetIdx];
+      const nextRole = role ? normalizeRole(role) : normalizeRole(target.role);
+
+      if (normalizeRole(target.role) === 'super_admin' && nextRole !== 'super_admin') {
+        const superAdminCount = admins.filter(
+          (a) => normalizeRole(a.role) === 'super_admin'
+        ).length;
+        if (superAdminCount <= 1) {
+          const err = new Error('Không thể hạ quyền tài khoản super_admin cuối cùng.');
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+
       updatedSelf = caller.id === target.id;
 
       updatedAdmin = {
         ...target,
         username,
         displayName,
+        role: nextRole,
         passwordHash: newPassword
           ? hashScryptPassword(newPassword)
           : target.passwordHash,
@@ -307,6 +325,16 @@ export async function deleteAdmin(req, res, next) {
         const err = new Error('Không thể tự xóa tài khoản đang đăng nhập.');
         err.statusCode = 400;
         throw err;
+      }
+      if (normalizeRole(target.role) === 'super_admin') {
+        const superAdminCount = admins.filter(
+          (a) => normalizeRole(a.role) === 'super_admin'
+        ).length;
+        if (superAdminCount <= 1) {
+          const err = new Error('Không thể xóa tài khoản super_admin cuối cùng.');
+          err.statusCode = 400;
+          throw err;
+        }
       }
 
       removedAdmin = target;

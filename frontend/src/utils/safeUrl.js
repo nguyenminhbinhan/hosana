@@ -1,8 +1,4 @@
-/**
- * Sanitizes external and relative URLs before rendering in href/src/audio attributes.
- * Permits only http://, https://, or safe single-slash relative paths (/...).
- */
-export function getSafeUrl(value) {
+function sanitizeUrlWithProtocols(value, allowedProtocols) {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
   if (!trimmed) return '';
@@ -12,9 +8,9 @@ export function getSafeUrl(value) {
     return '';
   }
 
-  // Allow safe relative paths (block protocol-relative // and /\)
+  // Allow safe single-slash relative paths (block protocol-relative // and backslashes)
   if (trimmed.startsWith('/')) {
-    if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
+    if (trimmed.startsWith('//') || trimmed.includes('\\')) {
       return '';
     }
     return trimmed;
@@ -22,13 +18,29 @@ export function getSafeUrl(value) {
 
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    if (allowedProtocols.has(parsed.protocol) && parsed.hostname) {
       return parsed.toString();
     }
     return '';
   } catch {
     return '';
   }
+}
+
+/**
+ * Sanitizes external and relative URLs before rendering in href/src attributes.
+ * Permits only http://, https://, or safe single-slash relative paths (/...).
+ */
+export function getSafeUrl(value) {
+  return sanitizeUrlWithProtocols(value, new Set(['http:', 'https:']));
+}
+
+/**
+ * Sanitizes audio URLs before playback.
+ * Permits only https:// or safe single-slash relative paths (/...).
+ */
+export function getSafeAudioUrl(value) {
+  return sanitizeUrlWithProtocols(value, new Set(['https:']));
 }
 
 export function getSafeEmail(value) {

@@ -1,4 +1,4 @@
-import { getSafeUrl } from '../utils/safeUrl';
+import { getSafeAudioUrl } from '../utils/safeUrl';
 
 class HosanaAudioEngine {
   constructor() {
@@ -12,12 +12,18 @@ class HosanaAudioEngine {
 
     this.currentTrack = null;
     this.isPlayingTrack = false;
+    this.playbackMode = null; // 'audio' | 'synth' | null
     this.trackInterval = null;
+    this.progressInterval = null;
     this.trackStep = 0;
+
+    this.progress = { currentTime: 0, duration: 0 };
 
     this.htmlAudio = null;
     this.mediaSourceMap = new WeakMap();
     this.useSyntheticSpectrum = false;
+
+    this.previewNodes = new Set();
 
     this.listeners = new Set();
     this.spectrumBuffer = new Uint8Array(64);
@@ -72,11 +78,54 @@ class HosanaAudioEngine {
       ambientActive: this.ambientActive,
       currentTrackId: this.currentTrack?.id || null,
       currentTrack: this.currentTrack,
-      isPlayingTrack: this.isPlayingTrack
+      isPlayingTrack: this.isPlayingTrack,
+      playbackMode: this.playbackMode,
+      progress: {
+        currentTime: this.progress.currentTime,
+        duration: this.progress.duration
+      }
     };
   }
 
-  playTone(freq, { type = 'triangle', startOffset = 0, duration = 0.9, gain = 0.22, cutoff = 2800 } = {}) {
+  registerPreviewNode(sourceNode, ampNode) {
+    const entry = { sourceNode, ampNode };
+    this.previewNodes.add(entry);
+    sourceNode.onended = () => {
+      this.previewNodes.delete(entry);
+    };
+  }
+
+  stopPreviews() {
+    if (this.previewNodes.size === 0) return;
+    const now = this.ctx ? this.ctx.currentTime : 0;
+
+    this.previewNodes.forEach(({ sourceNode, ampNode }) => {
+      try {
+        if (ampNode && this.ctx) {
+          ampNode.gain.cancelScheduledValues(now);
+          ampNode.gain.setValueAtTime(Math.max(0.0001, ampNode.gain.value), now);
+          ampNode.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
+        }
+        sourceNode.stop(now + 0.05);
+      } catch {
+        // Ignore nodes already stopped
+      }
+    });
+
+    this.previewNodes.clear();
+  }
+
+  playTone(
+    freq,
+    {
+      type = 'triangle',
+      startOffset = 0,
+      duration = 0.9,
+      gain = 0.22,
+      cutoff = 2800,
+      isPreview = false
+    } = {}
+  ) {
     const ctx = this.ensureContext();
     const now = ctx.currentTime + startOffset;
 
@@ -99,11 +148,22 @@ class HosanaAudioEngine {
     filter.connect(amp);
     amp.connect(this.compressor);
 
+    if (isPreview) {
+      this.registerPreviewNode(osc, amp);
+    }
+
     osc.start(now);
     osc.stop(now + duration + 0.04);
   }
 
-  playNoiseHit({ startOffset = 0, duration = 0.14, filterType = 'highpass', freq = 5500, gain = 0.18 } = {}) {
+  playNoiseHit({
+    startOffset = 0,
+    duration = 0.14,
+    filterType = 'highpass',
+    freq = 5500,
+    gain = 0.18,
+    isPreview = false
+  } = {}) {
     const ctx = this.ensureContext();
     const now = ctx.currentTime + startOffset;
     const sampleCount = Math.floor(ctx.sampleRate * duration);
@@ -128,11 +188,16 @@ class HosanaAudioEngine {
     filter.connect(amp);
     amp.connect(this.compressor);
 
+    if (isPreview) {
+      this.registerPreviewNode(source, amp);
+    }
+
     source.start(now);
     source.stop(now + duration + 0.02);
   }
 
   playInstrumentPreview(profile = 'acoustic') {
+    this.stopTrackAndPreviews();
     const normalized = String(profile || 'acoustic').toLowerCase();
     this.ensureContext();
 
@@ -144,7 +209,8 @@ class HosanaAudioEngine {
           startOffset: idx * 0.11,
           duration: 1.35,
           gain: 0.2,
-          cutoff: 2400
+          cutoff: 2400,
+          isPreview: true
         });
       });
       return;
@@ -158,10 +224,18 @@ class HosanaAudioEngine {
           startOffset: idx * 0.07,
           duration: 1.7,
           gain: 0.11,
-          cutoff: 1900
+          cutoff: 1900,
+          isPreview: true
         });
       });
-      this.playTone(659.25, { type: 'sine', startOffset: 0.45, duration: 1.5, gain: 0.14, cutoff: 3200 });
+      this.playTone(659.25, {
+        type: 'sine',
+        startOffset: 0.45,
+        duration: 1.5,
+        gain: 0.14,
+        cutoff: 3200,
+        isPreview: true
+      });
       return;
     }
 
@@ -173,14 +247,16 @@ class HosanaAudioEngine {
           startOffset: idx * 0.08,
           duration: 1.8,
           gain: 0.18,
-          cutoff: 3400
+          cutoff: 3400,
+          isPreview: true
         });
         this.playTone(n * 2, {
           type: 'sine',
           startOffset: idx * 0.08,
           duration: 0.65,
           gain: 0.05,
-          cutoff: 4200
+          cutoff: 4200,
+          isPreview: true
         });
       });
       return;
@@ -194,7 +270,8 @@ class HosanaAudioEngine {
           startOffset: 0,
           duration: 2.3,
           gain: 0.09,
-          cutoff: 1450
+          cutoff: 1450,
+          isPreview: true
         });
       });
       return;
@@ -214,7 +291,8 @@ class HosanaAudioEngine {
           startOffset: offset,
           duration: dur,
           gain: 0.32,
-          cutoff: 680
+          cutoff: 680,
+          isPreview: true
         });
       });
       return;
@@ -233,17 +311,39 @@ class HosanaAudioEngine {
         amp.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
         osc.connect(amp);
         amp.connect(this.compressor);
+        this.registerPreviewNode(osc, amp);
         osc.start(now);
         osc.stop(now + 0.28);
       };
 
       [0, 0.5, 0.875].forEach(triggerKick);
       [0.25, 0.75, 1.25].forEach((offset) => {
-        this.playNoiseHit({ startOffset: offset, duration: 0.16, filterType: 'bandpass', freq: 1800, gain: 0.24 });
-        this.playTone(185, { type: 'triangle', startOffset: offset, duration: 0.1, gain: 0.14, cutoff: 900 });
+        this.playNoiseHit({
+          startOffset: offset,
+          duration: 0.16,
+          filterType: 'bandpass',
+          freq: 1800,
+          gain: 0.24,
+          isPreview: true
+        });
+        this.playTone(185, {
+          type: 'triangle',
+          startOffset: offset,
+          duration: 0.1,
+          gain: 0.14,
+          cutoff: 900,
+          isPreview: true
+        });
       });
       [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25].forEach((offset) => {
-        this.playNoiseHit({ startOffset: offset, duration: 0.055, filterType: 'highpass', freq: 7200, gain: 0.1 });
+        this.playNoiseHit({
+          startOffset: offset,
+          duration: 0.055,
+          filterType: 'highpass',
+          freq: 7200,
+          gain: 0.1,
+          isPreview: true
+        });
       });
       return;
     }
@@ -256,19 +356,25 @@ class HosanaAudioEngine {
         startOffset: idx * 0.06,
         duration: 1.9,
         gain: 0.14,
-        cutoff: 2200
+        cutoff: 2200,
+        isPreview: true
       });
     });
   }
 
-  toggleAmbient() {
-    const ctx = this.ensureContext();
+  stopAmbient() {
+    if (!this.ambientActive || !this.ambientNodes) return false;
+    const ctx = this.ctx;
+    const oldNodes = this.ambientNodes;
 
-    if (this.ambientActive && this.ambientNodes) {
+    if (ctx) {
       const now = ctx.currentTime;
-      this.ambientNodes.master.gain.setValueAtTime(this.ambientNodes.master.gain.value, now);
-      this.ambientNodes.master.gain.exponentialRampToValueAtTime(0.0001, now + 0.65);
-      const oldNodes = this.ambientNodes;
+      try {
+        oldNodes.master.gain.setValueAtTime(oldNodes.master.gain.value, now);
+        oldNodes.master.gain.exponentialRampToValueAtTime(0.0001, now + 0.65);
+      } catch {
+        // ignore
+      }
       setTimeout(() => {
         oldNodes.oscillators.forEach((osc) => {
           try {
@@ -278,10 +384,27 @@ class HosanaAudioEngine {
           }
         });
       }, 700);
-      this.ambientNodes = null;
-      this.ambientActive = false;
-      this.notify();
-      return false;
+    } else {
+      oldNodes.oscillators.forEach((osc) => {
+        try {
+          osc.stop();
+        } catch {
+          // ignore
+        }
+      });
+    }
+
+    this.ambientNodes = null;
+    this.ambientActive = false;
+    this.notify();
+    return false;
+  }
+
+  toggleAmbient() {
+    const ctx = this.ensureContext();
+
+    if (this.ambientActive && this.ambientNodes) {
+      return this.stopAmbient();
     }
 
     const now = ctx.currentTime;
@@ -330,24 +453,119 @@ class HosanaAudioEngine {
     return true;
   }
 
-  stopTrack() {
+  clearTrackTimers() {
     if (this.trackInterval) {
       clearInterval(this.trackInterval);
       this.trackInterval = null;
     }
+    if (this.progressInterval) {
+      clearInterval(this.progressInterval);
+      this.progressInterval = null;
+    }
+  }
+
+  syncHtmlAudioProgress(notify = true) {
+    if (!this.htmlAudio) return;
+    const currentTime = Number.isFinite(this.htmlAudio.currentTime)
+      ? this.htmlAudio.currentTime
+      : 0;
+    const duration = Number.isFinite(this.htmlAudio.duration)
+      ? this.htmlAudio.duration
+      : 0;
+    this.progress = { currentTime, duration };
+    if (notify) {
+      this.notify();
+    }
+  }
+
+  startProgressPolling() {
+    if (this.progressInterval) {
+      clearInterval(this.progressInterval);
+    }
+    this.progressInterval = setInterval(() => {
+      if (this.htmlAudio && this.isPlayingTrack) {
+        this.syncHtmlAudioProgress(true);
+      }
+    }, 250);
+  }
+
+  attachHtmlAudioEvents(audio) {
+    audio.onloadedmetadata = () => this.syncHtmlAudioProgress(true);
+    audio.ondurationchange = () => this.syncHtmlAudioProgress(true);
+    audio.ontimeupdate = () => this.syncHtmlAudioProgress(true);
+    audio.onended = () => {
+      this.stopTrack();
+    };
+  }
+
+  pauseTrack() {
+    this.clearTrackTimers();
 
     if (this.htmlAudio) {
       this.htmlAudio.pause();
-      this.htmlAudio.currentTime = 0;
+      this.syncHtmlAudioProgress(false);
+    }
+
+    this.isPlayingTrack = false;
+    this.notify();
+  }
+
+  stopTrack() {
+    this.clearTrackTimers();
+
+    if (this.htmlAudio) {
+      this.htmlAudio.onloadedmetadata = null;
+      this.htmlAudio.ondurationchange = null;
+      this.htmlAudio.ontimeupdate = null;
+      this.htmlAudio.onended = null;
+      this.htmlAudio.pause();
+      try {
+        this.htmlAudio.currentTime = 0;
+      } catch {
+        // ignore
+      }
+      this.htmlAudio = null;
     }
 
     this.useSyntheticSpectrum = false;
     this.isPlayingTrack = false;
     this.currentTrack = null;
+    this.playbackMode = null;
+    this.trackStep = 0;
+    this.progress = { currentTime: 0, duration: 0 };
     this.notify();
   }
 
-  startSynthesizedLoop(track) {
+  stopTrackAndPreviews() {
+    this.stopTrack();
+    this.stopPreviews();
+  }
+
+  stopAll() {
+    this.stopTrackAndPreviews();
+    this.stopAmbient();
+  }
+
+  seekTo(seconds) {
+    if (!this.htmlAudio || !Number.isFinite(seconds)) return;
+    const rawDuration = Number.isFinite(this.htmlAudio.duration)
+      ? this.htmlAudio.duration
+      : this.progress.duration;
+    const clamped =
+      rawDuration > 0 ? Math.max(0, Math.min(seconds, rawDuration)) : Math.max(0, seconds);
+    try {
+      this.htmlAudio.currentTime = clamped;
+    } catch {
+      return;
+    }
+    this.progress = {
+      currentTime: clamped,
+      duration: rawDuration || 0
+    };
+    this.notify();
+  }
+
+  startSynthesizedLoop(track, preserveStep = false) {
     const mode = String(track?.mode || 'ambient').toLowerCase();
     const bpm = Number(track?.bpm) > 40 ? Number(track.bpm) : 80;
     const stepMs = Math.max(280, Math.round((60 / bpm) * 1000));
@@ -386,7 +604,9 @@ class HosanaAudioEngine {
     };
 
     const chords = progressions[mode] || progressions.ambient;
-    this.trackStep = 0;
+    if (!preserveStep) {
+      this.trackStep = 0;
+    }
 
     const triggerStep = () => {
       const chordIdx = Math.floor(this.trackStep / 4) % chords.length;
@@ -432,15 +652,37 @@ class HosanaAudioEngine {
 
     const isSameTrack = this.currentTrack && this.currentTrack.id === track.id;
     if (isSameTrack && this.isPlayingTrack) {
-      this.stopTrack();
+      this.pauseTrack();
       return this.getState();
     }
 
-    this.stopTrack();
+    if (isSameTrack && !this.isPlayingTrack) {
+      this.stopPreviews();
+      this.ensureContext();
+      if (this.htmlAudio && this.playbackMode === 'audio') {
+        try {
+          await this.htmlAudio.play();
+          this.isPlayingTrack = true;
+          this.startProgressPolling();
+          this.notify();
+          return this.getState();
+        } catch {
+          // fall through to fresh playback if resume fails
+        }
+      } else if (this.playbackMode === 'synth') {
+        this.startSynthesizedLoop(this.currentTrack, true);
+        this.isPlayingTrack = true;
+        this.notify();
+        return this.getState();
+      }
+    }
+
+    this.stopTrackAndPreviews();
     this.ensureContext();
     this.currentTrack = track;
+    this.progress = { currentTime: 0, duration: 0 };
 
-    const audioUrl = getSafeUrl(track.audioUrl || '');
+    const audioUrl = getSafeAudioUrl(track.audioUrl || '');
     if (audioUrl) {
       try {
         const audio = new Audio();
@@ -458,33 +700,38 @@ class HosanaAudioEngine {
           this.useSyntheticSpectrum = true;
         }
 
-        audio.onended = () => {
-          this.stopTrack();
-        };
-
+        this.attachHtmlAudioEvents(audio);
         this.htmlAudio = audio;
+        this.playbackMode = 'audio';
         await audio.play();
         this.isPlayingTrack = true;
+        this.syncHtmlAudioProgress(false);
+        this.startProgressPolling();
         this.notify();
         return this.getState();
       } catch {
         // Fallback to direct HTMLAudio without crossOrigin or synth loop
         try {
           const plainAudio = new Audio(audioUrl);
-          plainAudio.onended = () => this.stopTrack();
+          this.attachHtmlAudioEvents(plainAudio);
           this.htmlAudio = plainAudio;
+          this.playbackMode = 'audio';
           this.useSyntheticSpectrum = true;
           await plainAudio.play();
           this.isPlayingTrack = true;
+          this.syncHtmlAudioProgress(false);
+          this.startProgressPolling();
           this.notify();
           return this.getState();
         } catch {
+          this.htmlAudio = null;
           this.useSyntheticSpectrum = false;
         }
       }
     }
 
-    this.startSynthesizedLoop(track);
+    this.playbackMode = 'synth';
+    this.startSynthesizedLoop(track, false);
     this.isPlayingTrack = true;
     this.notify();
     return this.getState();

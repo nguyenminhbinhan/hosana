@@ -6,6 +6,27 @@ import {
   isCloudinaryConfigured,
 } from '../config/cloudinary.js';
 
+const PUBLIC_ID_REGEX = /^[a-zA-Z0-9/_-]+$/;
+
+export function isValidCloudinaryPublicId(publicId) {
+  if (typeof publicId !== 'string') return false;
+  const folderPrefix = `${CLOUDINARY_FOLDER}/`;
+  if (
+    !publicId ||
+    publicId.length <= folderPrefix.length ||
+    publicId.length > 255 ||
+    !publicId.startsWith(folderPrefix) ||
+    publicId.endsWith('/') ||
+    publicId.includes('..') ||
+    publicId.includes('//') ||
+    publicId.includes('\\') ||
+    !PUBLIC_ID_REGEX.test(publicId)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function mapResource(resource) {
   return {
     publicId: resource.public_id,
@@ -114,5 +135,40 @@ export async function listFolderResources() {
       `[Cloudinary] Could not list resources in "${CLOUDINARY_FOLDER}/": ${err?.message || 'Unknown error'}`
     );
     return [];
+  }
+}
+
+export async function destroyImage(publicId) {
+  if (!isValidCloudinaryPublicId(publicId)) {
+    const err = new Error(
+      `publicId không hợp lệ. Phải bắt đầu bằng "${CLOUDINARY_FOLDER}/" và chỉ chứa chữ cái, số, /, _, -.`
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  assertCloudinaryConfigured();
+
+  try {
+    const destroyResult = await cloudinary.uploader.destroy(publicId, {
+      resource_type: 'image',
+    });
+    return {
+      publicId,
+      result: destroyResult?.result || 'ok',
+    };
+  } catch (err) {
+    const isUpstreamAuthOrServer =
+      !err?.http_code || err.http_code >= 500 || err.http_code === 401 || err.http_code === 403;
+    const destroyErr = new Error(
+      env.isProd || isUpstreamAuthOrServer
+        ? 'Không thể xóa hình ảnh trên Cloudinary.'
+        : err?.message || 'Không thể xóa hình ảnh trên Cloudinary.'
+    );
+    destroyErr.statusCode =
+      err?.http_code && err.http_code >= 400 && err.http_code < 500 && !isUpstreamAuthOrServer
+        ? err.http_code
+        : 502;
+    throw destroyErr;
   }
 }

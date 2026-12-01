@@ -1,10 +1,13 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import AdminAccountManager from '../components/AdminAccountManager';
+import StageSpinner from '../components/StageSpinner';
+
+const AdminAccountManager = lazy(() => import('../components/AdminAccountManager'));
 
 export default function LoginPage() {
   const { user, isAuthenticated, login, logout } = useAuth();
+  const isSuperAdmin = user?.role === 'super_admin';
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTo = location.state?.from?.pathname || '/admin';
@@ -89,19 +92,21 @@ export default function LoginPage() {
                   <i className="bi bi-box-arrow-in-right me-1" />
                   Đăng nhập
                 </button>
-                <button
-                  type="button"
-                  className={`btn btn-sm flex-grow-1 ${
-                    activeTab === 'manage' ? 'btn-gold' : 'btn-stage-outline'
-                  }`}
-                  onClick={() => {
-                    setError('');
-                    setActiveTab('manage');
-                  }}
-                >
-                  <i className="bi bi-shield-lock me-1" />
-                  Sửa / Tạo Admin
-                </button>
+                {(!isAuthenticated || isSuperAdmin) && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm flex-grow-1 ${
+                      activeTab === 'manage' ? 'btn-gold' : 'btn-stage-outline'
+                    }`}
+                    onClick={() => {
+                      setError('');
+                      setActiveTab('manage');
+                    }}
+                  >
+                    <i className="bi bi-shield-lock me-1" />
+                    Sửa / Tạo Admin
+                  </button>
+                )}
               </div>
 
               {error && (
@@ -127,14 +132,16 @@ export default function LoginPage() {
                         <i className="bi bi-speedometer2 me-2" />
                         Vào trang Quản trị CMS
                       </Link>
-                      <button
-                        type="button"
-                        className="btn btn-stage-outline"
-                        onClick={() => setActiveTab('manage')}
-                      >
-                        <i className="bi bi-person-gear me-2" />
-                        Đổi tài khoản / Tạo thêm Admin
-                      </button>
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          className="btn btn-stage-outline"
+                          onClick={() => setActiveTab('manage')}
+                        >
+                          <i className="bi bi-person-gear me-2" />
+                          Đổi tài khoản / Tạo thêm Admin
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-crimson"
@@ -223,7 +230,15 @@ export default function LoginPage() {
                       </button>
                     </div>
                   </div>
-                  <AdminAccountManager compact />
+                  {isSuperAdmin ? (
+                    <Suspense fallback={<StageSpinner label="Đang tải trình quản lý tài khoản..." />}>
+                      <AdminAccountManager compact />
+                    </Suspense>
+                  ) : (
+                    <div className="alert alert-warning small mb-0">
+                      Chỉ tài khoản <strong>super_admin</strong> mới có quyền quản lý danh sách tài khoản quản trị.
+                    </div>
+                  )}
                 </div>
               ) : (
                 <form onSubmit={(e) => handleSubmit(e, true)} noValidate>

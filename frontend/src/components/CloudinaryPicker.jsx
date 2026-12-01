@@ -1,97 +1,29 @@
 import { useEffect, useState, useCallback } from 'react';
+import { useAuth } from '../context/AuthContext';
 import api from '../services/api';
 import env from '../config/env';
 import { getSafeUrl } from '../utils/safeUrl';
 
-export function CloudinaryImageField({
-  label = 'Hình ảnh',
-  value = '',
-  onChange,
-  placeholder = 'https://res.cloudinary.com/... hoặc chọn từ Cloudinary'
-}) {
-  const [open, setOpen] = useState(false);
-
-  return (
-    <div className="mb-3">
-      <label className="form-label d-flex justify-content-between align-items-center">
-        <span>{label}</span>
-        <span className="font-mono text-gold" style={{ fontSize: '0.72rem' }}>
-          folder: {env.cloudinaryFolder}
-        </span>
-      </label>
-
-      <div className="d-flex flex-column flex-sm-row gap-2 align-items-stretch align-items-sm-center">
-        <div
-          className="rounded-3 border overflow-hidden d-flex align-items-center justify-content-center flex-shrink-0"
-          style={{
-            width: '68px',
-            height: '52px',
-            borderColor: 'rgba(247, 198, 94, 0.35)',
-            background: '#0d0d11'
-          }}
-        >
-          {getSafeUrl(value) ? (
-            <img
-              src={getSafeUrl(value)}
-              alt="Xem trước"
-              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-              onError={(e) => {
-                e.currentTarget.style.display = 'none';
-              }}
-            />
-          ) : (
-            <i className="bi bi-image text-stage-muted" />
-          )}
-        </div>
-
-        <input
-          type="url"
-          className="form-control"
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder={placeholder}
-        />
-
-        <button
-          type="button"
-          className="btn btn-stage-outline flex-shrink-0 d-inline-flex align-items-center justify-content-center gap-2"
-          onClick={() => setOpen(true)}
-        >
-          <i className="bi bi-cloud-arrow-up text-gold" />
-          <span>Cloudinary</span>
-        </button>
-
-        {value && (
-          <button
-            type="button"
-            className="btn btn-outline-danger flex-shrink-0"
-            title="Xóa đường dẫn ảnh"
-            onClick={() => onChange('')}
-          >
-            <i className="bi bi-x-lg" />
-          </button>
-        )}
-      </div>
-
-      {open && (
-        <CloudinaryPicker
-          currentUrl={value}
-          onSelect={(url) => {
-            onChange(url);
-            setOpen(false);
-          }}
-          onClose={() => setOpen(false)}
-        />
-      )}
-    </div>
-  );
+function formatUsedInEntry(entry) {
+  if (!entry) return 'Nội dung đang sử dụng';
+  if (typeof entry === 'string') return entry;
+  const section = entry.section || entry.type || entry.collection || '';
+  const title = entry.title || entry.name || entry.label || entry.id || '';
+  const field = entry.field ? ` (${entry.field})` : '';
+  return [section, title].filter(Boolean).join(': ') + field || JSON.stringify(entry);
 }
 
 export default function CloudinaryPicker({ currentUrl = '', onSelect, onClose }) {
+  const { user } = useAuth();
+  const isSuperAdmin = user?.role === 'super_admin';
+  const canDeleteMedia = isSuperAdmin || user?.role === 'editor';
+
   const [tab, setTab] = useState('gallery'); // 'gallery' | 'upload' | 'url'
   const [items, setItems] = useState([]);
   const [loadingList, setLoadingList] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [deletingId, setDeletingId] = useState('');
+  const [deleteConflict, setDeleteConflict] = useState(null); // { item, usedIn, message }
   const [search, setSearch] = useState('');
   const [manualUrl, setManualUrl] = useState(currentUrl || '');
   const [selectedUrl, setSelectedUrl] = useState(currentUrl || '');
@@ -146,6 +78,45 @@ export default function CloudinaryPicker({ currentUrl = '', onSelect, onClose })
     } finally {
       setUploading(false);
       event.target.value = '';
+    }
+  };
+
+  const handleDeleteMedia = async (item, force = false) => {
+    if (!item?.publicId) return;
+    if (!force && !window.confirm(`Xóa ảnh "${item.publicId}" khỏi Cloudinary?`)) {
+      return;
+    }
+
+    setDeletingId(item.publicId);
+    setFeedback({ type: '', message: '' });
+    try {
+      await api.deleteMedia(item.publicId, force);
+      setDeleteConflict(null);
+      setItems((prev) => prev.filter((x) => x.publicId !== item.publicId));
+      if (selectedUrl === getSafeUrl(item.url)) {
+        setSelectedUrl('');
+      }
+      setFeedback({
+        type: 'success',
+        message: `Đã xóa ảnh "${item.publicId}" khỏi thư viện.`
+      });
+    } catch (err) {
+      if (err.status === 409) {
+        const usedIn = err.data?.usedIn || err.data?.data?.usedIn || [];
+        setDeleteConflict({
+          item,
+          usedIn: Array.isArray(usedIn) ? usedIn : [usedIn].filter(Boolean),
+          message:
+            err.message || 'Ảnh này đang được sử dụng trong nội dung CMS của Hosana Studio.'
+        });
+      } else {
+        setFeedback({
+          type: 'danger',
+          message: err.message || 'Không thể xóa ảnh trên Cloudinary.'
+        });
+      }
+    } finally {
+      setDeletingId('');
     }
   };
 
@@ -254,6 +225,66 @@ export default function CloudinaryPicker({ currentUrl = '', onSelect, onClose })
           </div>
         )}
 
+        {/* 409 Conflict usedIn inline warning box */}
+        {deleteConflict && (
+          <div
+            className="p-3 rounded-3 mb-3"
+            role="alert"
+            style={{
+              background: 'rgba(239, 43, 79, 0.12)',
+              border: '1px solid rgba(239, 43, 79, 0.45)'
+            }}
+          >
+            <div className="d-flex align-items-start gap-2 mb-2">
+              <i className="bi bi-exclamation-octagon-fill text-crimson fs-5" />
+              <div className="flex-grow-1">
+                <div className="fw-semibold text-ivory">
+                  Không thể xóa ngay ảnh đang được sử dụng
+                </div>
+                <div className="small text-stage-muted">
+                  {deleteConflict.message} (
+                  <span className="font-mono text-gold">{deleteConflict.item.publicId}</span>)
+                </div>
+              </div>
+            </div>
+
+            {deleteConflict.usedIn.length > 0 && (
+              <div className="small mb-3 ps-4">
+                <div className="text-gold fw-semibold mb-1">Đang được gắn tại:</div>
+                <ul className="mb-0 ps-3 text-ivory">
+                  {deleteConflict.usedIn.map((entry, idx) => (
+                    <li key={idx}>{formatUsedInEntry(entry)}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="d-flex flex-wrap justify-content-end gap-2">
+              <button
+                type="button"
+                className="btn btn-stage-outline btn-sm"
+                onClick={() => setDeleteConflict(null)}
+                disabled={Boolean(deletingId)}
+              >
+                Hủy
+              </button>
+              {isSuperAdmin && (
+                <button
+                  type="button"
+                  className="btn btn-crimson btn-sm"
+                  onClick={() => handleDeleteMedia(deleteConflict.item, true)}
+                  disabled={deletingId === deleteConflict.item.publicId}
+                >
+                  <i className="bi bi-trash-fill me-1" />
+                  {deletingId === deleteConflict.item.publicId
+                    ? 'Đang xóa...'
+                    : 'Vẫn xóa (Force)'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Tab 1: Gallery */}
         {tab === 'gallery' && (
           <div>
@@ -301,44 +332,64 @@ export default function CloudinaryPicker({ currentUrl = '', onSelect, onClose })
                   const safeItemUrl = getSafeUrl(item.url);
                   if (!safeItemUrl) return null;
                   const isSelected = selectedUrl === safeItemUrl;
+                  const isDeleting = deletingId === item.publicId;
                   return (
                     <div className="col-6 col-sm-4 col-md-3" key={item.publicId || safeItemUrl}>
-                      <button
-                        type="button"
-                        className="w-100 text-start p-0 border-0 bg-transparent"
-                        onClick={() => {
-                          setSelectedUrl(safeItemUrl);
-                          setManualUrl(safeItemUrl);
-                          if (onSelect) onSelect(safeItemUrl);
-                        }}
-                      >
-                        <div
-                          className="rounded-3 overflow-hidden position-relative"
-                          style={{
-                            border: isSelected
-                              ? '2px solid #f7c65e'
-                              : '1px solid rgba(247, 244, 238, 0.14)',
-                            background: '#0d0d11',
-                            aspectRatio: '4 / 3'
+                      <div className="d-flex flex-column h-100">
+                        <button
+                          type="button"
+                          className="w-100 text-start p-0 border-0 bg-transparent"
+                          onClick={() => {
+                            setSelectedUrl(safeItemUrl);
+                            setManualUrl(safeItemUrl);
+                            if (onSelect) onSelect(safeItemUrl);
                           }}
                         >
-                          <img
-                            src={safeItemUrl}
-                            alt={item.publicId}
-                            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                          />
-                          {isSelected && (
-                            <span
-                              className="position-absolute top-0 end-0 m-1 badge bg-warning text-dark"
-                            >
-                              <i className="bi bi-check-lg" />
-                            </span>
-                          )}
-                        </div>
-                        <div className="small text-stage-muted text-truncate mt-1 font-mono" style={{ fontSize: '0.7rem' }}>
-                          {item.publicId || 'cloudinary-asset'}
-                        </div>
-                      </button>
+                          <div
+                            className="rounded-3 overflow-hidden position-relative"
+                            style={{
+                              border: isSelected
+                                ? '2px solid #f7c65e'
+                                : '1px solid rgba(247, 244, 238, 0.14)',
+                              background: '#0d0d11',
+                              aspectRatio: '4 / 3'
+                            }}
+                          >
+                            <img
+                              src={safeItemUrl}
+                              alt={item.publicId}
+                              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                            />
+                            {isSelected && (
+                              <span className="position-absolute top-0 end-0 m-1 badge bg-warning text-dark">
+                                <i className="bi bi-check-lg" />
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className="small text-stage-muted text-truncate mt-1 font-mono"
+                            style={{ fontSize: '0.7rem' }}
+                          >
+                            {item.publicId || 'cloudinary-asset'}
+                          </div>
+                        </button>
+
+                        {canDeleteMedia && item.publicId && (
+                          <button
+                            type="button"
+                            className="btn btn-outline-danger btn-sm mt-1 py-0 px-2 d-inline-flex align-items-center justify-content-center gap-1"
+                            style={{ fontSize: '0.72rem' }}
+                            disabled={isDeleting}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteMedia(item, false);
+                            }}
+                          >
+                            <i className="bi bi-trash" />
+                            <span>{isDeleting ? 'Đang xóa...' : 'Xóa ảnh'}</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -361,7 +412,8 @@ export default function CloudinaryPicker({ currentUrl = '', onSelect, onClose })
               Tải ảnh trực tiếp lên Cloudinary
             </h5>
             <p className="small text-stage-muted mb-3">
-              Ảnh sẽ được lưu vào thư mục <code>{env.cloudinaryFolder}</code> thông qua endpoint bảo mật của backend.
+              Ảnh sẽ được lưu vào thư mục <code>{env.cloudinaryFolder}</code> thông qua endpoint bảo
+              mật của backend.
             </p>
             <label className="btn btn-gold">
               {uploading ? (
@@ -411,7 +463,8 @@ export default function CloudinaryPicker({ currentUrl = '', onSelect, onClose })
                     if (!safe) {
                       setFeedback({
                         type: 'danger',
-                        message: 'URL không hợp lệ. Chỉ chấp nhận http://, https:// hoặc đường dẫn /...'
+                        message:
+                          'URL không hợp lệ. Chỉ chấp nhận http://, https:// hoặc đường dẫn /...'
                       });
                       return;
                     }
@@ -424,7 +477,8 @@ export default function CloudinaryPicker({ currentUrl = '', onSelect, onClose })
             </div>
             {manualUrl.trim() && !getSafeUrl(manualUrl) && (
               <div className="alert alert-danger py-2 small mb-2">
-                URL không hợp lệ hoặc không an toàn. Chỉ chấp nhận http://, https:// hoặc đường dẫn tương đối bắt đầu bằng /.
+                URL không hợp lệ hoặc không an toàn. Chỉ chấp nhận http://, https:// hoặc đường dẫn
+                tương đối bắt đầu bằng /.
               </div>
             )}
             {getSafeUrl(manualUrl) && (

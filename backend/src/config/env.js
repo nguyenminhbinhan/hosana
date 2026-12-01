@@ -18,13 +18,56 @@ for (const key of REQUIRED_VARS) {
 }
 
 const nodeEnv = (process.env.NODE_ENV || 'production').trim();
+
+const WEAK_JWT_SECRETS = new Set([
+  'hosana_jwt_secret_example_key_2026_change_in_prod',
+  'change_me',
+  'changeme',
+  'your_jwt_secret',
+  'your_secret',
+  'jwt_secret',
+  'secret',
+  'default',
+  'placeholder',
+]);
+
+const jwtSecret = process.env.JWT_SECRET.trim();
+if (nodeEnv === 'production') {
+  const lowerJwt = jwtSecret.toLowerCase();
+  if (jwtSecret.length < 32) {
+    throw new Error('JWT_SECRET must be at least 32 characters in production.');
+  }
+  if (
+    WEAK_JWT_SECRETS.has(lowerJwt) ||
+    lowerJwt.includes('change_in_prod') ||
+    lowerJwt.includes('change_me') ||
+    lowerJwt.includes('example')
+  ) {
+    throw new Error('JWT_SECRET must not use an example or placeholder value in production.');
+  }
+}
+
 const rawOrigin = (
   process.env.CLIENT_ORIGIN || 'https://frontend-six-tau-v6lgkg5mk4.vercel.app'
 ).trim();
-const origins = rawOrigin
+const rawOriginTokens = rawOrigin
   .split(',')
   .map((item) => item.trim().replace(/\/+$/, ''))
-  .filter((item) => Boolean(item) && item !== '*');
+  .filter(Boolean);
+
+if (nodeEnv === 'production') {
+  if (
+    rawOrigin.includes('*') ||
+    rawOriginTokens.some((item) => item === '*' || item.includes('*'))
+  ) {
+    throw new Error('CLIENT_ORIGIN must not contain wildcard "*" in production.');
+  }
+}
+
+const origins = rawOriginTokens.filter((item) => item !== '*');
+if (nodeEnv === 'production' && origins.length === 0) {
+  throw new Error('CLIENT_ORIGIN must define at least one valid origin in production.');
+}
 
 const rawDataPath = (process.env.DATA_FILE_PATH || './src/data/hosana-db.json').trim();
 const dataFilePath = path.isAbsolute(rawDataPath)
@@ -47,7 +90,7 @@ export const env = Object.freeze({
     passwordHash: process.env.ADMIN_PASSWORD_HASH.trim(),
   }),
   jwt: Object.freeze({
-    secret: process.env.JWT_SECRET.trim(),
+    secret: jwtSecret,
     expiresIn: (process.env.JWT_EXPIRES_IN || '8h').trim(),
   }),
   cloudinary: Object.freeze({

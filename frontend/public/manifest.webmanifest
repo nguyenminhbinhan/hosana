@@ -1,0 +1,25 @@
+{
+  "name": "Hosana Studio — Band Nhạc Nghệ Thuật",
+  "short_name": "Hosana Studio",
+  "description": "Hosana Studio — Band nhạc nghệ thuật đương đại, phòng thu sáng tạo và không gian trình diễn ánh sáng sân khấu.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#101013",
+  "background_color": "#101013",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "/logo.jpg",
+      "sizes": "192x192",
+      "type": "image/jpeg",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any"
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -53,6 +54,12 @@ test('GET /api/health returns healthy status', async () => {
   assert.equal(res.status, 200);
   assert.equal(res.body.ok, true);
   assert.equal(res.body.status, 'healthy');
+  assert.equal(res.body.service, 'hosana-studio-api');
+  assert.equal(res.body.storage, 'json');
+  assert.equal(res.body.version, '1.0.0');
+  assert.equal(typeof res.body.uptimeSeconds, 'number');
+  assert.ok(res.body.uptimeSeconds >= 0);
+  assert.ok(res.body.timestamp);
 });
 
 test('GET /api/content seeds database and excludes bookings', async () => {
@@ -64,6 +71,8 @@ test('GET /api/content seeds database and excludes bookings', async () => {
   assert.equal(res.body.data.instruments.length, 7);
   assert.equal(res.body.data.shows.length, 4);
   assert.equal(res.body.data.audio.length, 3);
+  assert.equal(res.body.data.version, 1);
+  assert.ok(res.body.data.updatedAt);
   assert.equal('bookings' in res.body.data, false);
 });
 
@@ -489,4 +498,490 @@ test('Admin account CRUD requires auth, enforces currentPassword on update, and 
     headers: authHeaders,
   });
   assert.equal(delSecond.status, 200);
+});
+
+test('Optimistic locking, booking filters/notes, media lifecycle, import dry-run/backup, and RBAC', async () => {
+  // Login once as primary super_admin
+  const loginRes = await request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: testPassword }),
+  });
+  assert.equal(loginRes.status, 200);
+  assert.equal(loginRes.body.user.role, 'super_admin');
+
+  const superHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${loginRes.body.token}`,
+  };
+
+  // 1. Optimistic locking
+  const contentBefore = await request('/api/content');
+  const startVersion = contentBefore.body.data.version;
+  assert.ok(Number.isInteger(startVersion) && startVersion >= 1);
+
+  const homeUpdateOk = await request('/api/content/home', {
+    method: 'PUT',
+    headers: superHeaders,
+    body: JSON.stringify({
+      ...contentBefore.body.data.home,
+      headline: 'HOSANA STUDIO V2',
+      expectedVersion: startVersion,
+    }),
+  });
+  assert.equal(homeUpdateOk.status, 200);
+  assert.equal(homeUpdateOk.body.version, startVersion + 1);
+  assert.ok(homeUpdateOk.body.updatedAt);
+
+  // Stale expectedVersion must return 409 Conflict
+  const homeConflict = await request('/api/content/home', {
+    method: 'PUT',
+    headers: superHeaders,
+    body: JSON.stringify({
+      ...contentBefore.body.data.home,
+      headline: 'STALE WRITE',
+      expectedVersion: startVersion,
+    }),
+  });
+  assert.equal(homeConflict.status, 409);
+  assert.equal(homeConflict.body.ok, false);
+  assert.equal(homeConflict.body.currentVersion, startVersion + 1);
+
+  // Stale expectedVersion on item PUT must return 409 Conflict
+  const memberConflict = await request('/api/content/band/members/mem-1', {
+    method: 'PUT',
+    headers: superHeaders,
+    body: JSON.stringify({
+      name: 'Nguyễn Minh Khôi',
+      role: 'Director',
+      expectedVersion: startVersion,
+    }),
+  });
+  assert.equal(memberConflict.status, 409);
+  assert.equal(memberConflict.body.currentVersion, startVersion + 1);
+
+  // Matching expectedVersion on item PUT must return 200 and increment version
+  const tempLockMember = await request('/api/content/band/members', {
+    method: 'POST',
+    headers: superHeaders,
+    body: JSON.stringify({
+      name: 'Lock Tester',
+      role: 'Session Player',
+    }),
+  });
+  assert.equal(tempLockMember.status, 201);
+  const memberPutOk = await request(`/api/content/band/members/${tempLockMember.body.data.id}`, {
+    method: 'PUT',
+    headers: superHeaders,
+    body: JSON.stringify({
+      name: 'Lock Tester Updated',
+      role: 'Lead Session Player',
+      expectedVersion: tempLockMember.body.version,
+    }),
+  });
+  assert.equal(memberPutOk.status, 200);
+  assert.equal(memberPutOk.body.version, tempLockMember.body.version + 1);
+  await request(`/api/content/band/members/${tempLockMember.body.data.id}`, {
+    method: 'DELETE',
+    headers: superHeaders,
+  });
+
+  // 2. Booking upgrades: internalNote default, flexible PATCH, status & search filters
+  const b1 = await request('/api/bookings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'Phạm Hoàng Long',
+      email: 'long@example.com',
+      phone: '0912345678',
+      bookingType: 'Live Acoustic Show',
+      message: 'Đặt show acoustic cuối tuần tại Thảo Điền.',
+    }),
+  });
+  assert.equal(b1.status, 201);
+  assert.equal(b1.body.data.internalNote, '');
+
+  const b2 = await request('/api/bookings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'Lê Ngọc Hà',
+      email: 'ha@example.com',
+      phone: '0987654321',
+      bookingType: 'Studio Recording',
+      message: 'Thu âm single ballad cùng piano.',
+    }),
+  });
+  assert.equal(b2.status, 201);
+
+  // PATCH empty payload must fail 400
+  const emptyPatch = await request(`/api/bookings/${b1.body.data.id}`, {
+    method: 'PATCH',
+    headers: superHeaders,
+    body: JSON.stringify({}),
+  });
+  assert.equal(emptyPatch.status, 400);
+
+  // PATCH only internalNote (with XSS & >1000 chars)
+  const longNote = `<script>alert(1)</script>VIP Khách quen ${'x'.repeat(1100)}`;
+  const noteOnlyPatch = await request(`/api/bookings/${b1.body.data.id}`, {
+    method: 'PATCH',
+    headers: superHeaders,
+    body: JSON.stringify({ internalNote: longNote }),
+  });
+  assert.equal(noteOnlyPatch.status, 200);
+  assert.equal(noteOnlyPatch.body.data.status, 'new');
+  assert.equal(noteOnlyPatch.body.data.internalNote.length, 1000);
+  assert.equal(noteOnlyPatch.body.data.internalNote.includes('<script>'), false);
+
+  // PATCH only status
+  const statusOnlyPatch = await request(`/api/bookings/${b2.body.data.id}`, {
+    method: 'PATCH',
+    headers: superHeaders,
+    body: JSON.stringify({ status: 'confirmed' }),
+  });
+  assert.equal(statusOnlyPatch.status, 200);
+  assert.equal(statusOnlyPatch.body.data.status, 'confirmed');
+
+  // GET /api/bookings?status=confirmed
+  const confirmedList = await request('/api/bookings?status=confirmed', {
+    headers: superHeaders,
+  });
+  assert.equal(confirmedList.status, 200);
+  assert.equal(confirmedList.body.data.length, 1);
+  assert.equal(confirmedList.body.data[0].id, b2.body.data.id);
+
+  // GET /api/bookings?status=all&search=vip
+  const searchNoteList = await request('/api/bookings?status=all&search=VIP', {
+    headers: superHeaders,
+  });
+  assert.equal(searchNoteList.status, 200);
+  assert.equal(searchNoteList.body.data.length, 1);
+  assert.equal(searchNoteList.body.data[0].id, b1.body.data.id);
+
+  // 3. RBAC: create editor admin (default role = 'editor') & verify permissions
+  const editorPass = 'EditorSecret!2026';
+  const createEditorRes = await request('/api/auth/admins', {
+    method: 'POST',
+    headers: superHeaders,
+    body: JSON.stringify({
+      username: 'hosana.editor',
+      displayName: 'Biên tập viên',
+      password: editorPass,
+    }),
+  });
+  assert.equal(createEditorRes.status, 201);
+  assert.equal(createEditorRes.body.data.role, 'editor');
+  const editorId = createEditorRes.body.data.id;
+
+  const editorLogin = await request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'hosana.editor', password: editorPass }),
+  });
+  assert.equal(editorLogin.status, 200);
+  assert.equal(editorLogin.body.user.role, 'editor');
+
+  const editorHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${editorLogin.body.token}`,
+  };
+
+  // Editor can update CMS content (PUT /api/content/home -> 200)
+  const beforeEditorPut = await request('/api/content');
+  const editorHomePut = await request('/api/content/home', {
+    method: 'PUT',
+    headers: editorHeaders,
+    body: JSON.stringify({
+      ...beforeEditorPut.body.data.home,
+      headline: 'HOSANA STUDIO V2',
+      expectedVersion: beforeEditorPut.body.data.version,
+    }),
+  });
+  assert.equal(editorHomePut.status, 200);
+  assert.equal(editorHomePut.body.version, beforeEditorPut.body.data.version + 1);
+
+  // Editor cannot access /api/auth/admins or /api/content/import -> 403
+  const forbiddenChecks = await Promise.all([
+    request('/api/auth/admins', { headers: editorHeaders }),
+    request('/api/auth/admins', {
+      method: 'POST',
+      headers: editorHeaders,
+      body: JSON.stringify({ username: 'other', password: 'Password123!' }),
+    }),
+    request(`/api/auth/admins/${editorId}`, {
+      method: 'PUT',
+      headers: editorHeaders,
+      body: JSON.stringify({ username: 'hosana.editor', currentPassword: editorPass }),
+    }),
+    request(`/api/auth/admins/${editorId}`, {
+      method: 'DELETE',
+      headers: editorHeaders,
+    }),
+    request('/api/content/import', {
+      method: 'POST',
+      headers: editorHeaders,
+      body: JSON.stringify({}),
+    }),
+    request('/api/content/import?dryRun=true', {
+      method: 'POST',
+      headers: editorHeaders,
+      body: JSON.stringify({}),
+    }),
+  ]);
+  for (const res of forbiddenChecks) {
+    assert.equal(res.status, 403);
+  }
+
+  // Cannot downgrade last super_admin
+  const downgradeLastSuper = await request('/api/auth/admins/adm-1', {
+    method: 'PUT',
+    headers: superHeaders,
+    body: JSON.stringify({
+      username: 'admin',
+      displayName: 'Quản trị viên chính',
+      role: 'editor',
+      currentPassword: testPassword,
+    }),
+  });
+  assert.equal(downgradeLastSuper.status, 400);
+
+  // 4. Cloudinary media lifecycle (DELETE /api/media)
+  const unauthMediaDel = await request('/api/media', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ publicId: 'hosana/test' }),
+  });
+  assert.equal(unauthMediaDel.status, 401);
+
+  for (const badId of [
+    '',
+    'other/img',
+    'hosana/../secret',
+    'hosana/%2e%2e/secret',
+    'hosana\\secret',
+    'hosana/bad\\path',
+    ' hosana/test',
+    'hosana/test ',
+    'hosana//bad',
+    'hosana/bad name',
+    'hosana/',
+  ]) {
+    const badDel = await request('/api/media', {
+      method: 'DELETE',
+      headers: superHeaders,
+      body: JSON.stringify({ publicId: badId }),
+    });
+    assert.equal(badDel.status, 400, `Expected 400 for publicId: ${badId}`);
+
+    const badQueryDel = await request(
+      `/api/media?publicId=${encodeURIComponent(badId)}`,
+      {
+        method: 'DELETE',
+        headers: superHeaders,
+      }
+    );
+    assert.equal(badQueryDel.status, 400, `Expected 400 for query publicId: ${badId}`);
+  }
+
+  const encodedTraversalDel = await request('/api/media?publicId=hosana/%2e%2e/secret', {
+    method: 'DELETE',
+    headers: superHeaders,
+  });
+  assert.equal(encodedTraversalDel.status, 400);
+
+  // Attach image URL to a show and verify 409 Conflict with usedIn
+  const usedShow = await request('/api/content/shows', {
+    method: 'POST',
+    headers: superHeaders,
+    body: JSON.stringify({
+      date: '2027-03-10',
+      title: 'Đêm Nhạc Biển',
+      venue: 'Vũng Tàu',
+      posterUrl: 'https://res.cloudinary.com/demo/image/upload/v1/hosana/poster-bien.jpg',
+    }),
+  });
+  assert.equal(usedShow.status, 201);
+
+  const conflictDel = await request('/api/media', {
+    method: 'DELETE',
+    headers: superHeaders,
+    body: JSON.stringify({ publicId: 'hosana/poster-bien' }),
+  });
+  assert.equal(conflictDel.status, 409);
+  assert.deepEqual(conflictDel.body.usedIn, ['Show: Đêm Nhạc Biển']);
+
+  // Editor cannot use force=true -> 403 Forbidden
+  const editorForceDel = await request('/api/media?publicId=hosana/poster-bien&force=true', {
+    method: 'DELETE',
+    headers: editorHeaders,
+  });
+  assert.equal(editorForceDel.status, 403);
+
+  // Clean up test show
+  await request(`/api/content/shows/${usedShow.body.data.id}`, {
+    method: 'DELETE',
+    headers: superHeaders,
+  });
+
+  // Attach image URL to band.members and verify 409 Conflict with usedIn
+  const usedMember = await request('/api/content/band/members', {
+    method: 'POST',
+    headers: superHeaders,
+    body: JSON.stringify({
+      name: 'Nghệ sĩ Khách mời',
+      role: 'Guest Vocal',
+      avatarUrl: 'https://res.cloudinary.com/demo/image/upload/v1/hosana/member-avatar.jpg',
+    }),
+  });
+  assert.equal(usedMember.status, 201);
+
+  const memberConflictDel = await request('/api/media', {
+    method: 'DELETE',
+    headers: superHeaders,
+    body: JSON.stringify({ publicId: 'hosana/member-avatar' }),
+  });
+  assert.equal(memberConflictDel.status, 409);
+  assert.deepEqual(memberConflictDel.body.usedIn, ['Thành viên: Nghệ sĩ Khách mời']);
+
+  await request(`/api/content/band/members/${usedMember.body.data.id}`, {
+    method: 'DELETE',
+    headers: superHeaders,
+  });
+
+  // 5. Auto backup & dry-run preview on import
+  const exportRes = await request('/api/content/export', { headers: superHeaders });
+  assert.equal(exportRes.status, 200);
+  const versionBeforeImport = (await request('/api/content')).body.data.version;
+
+  const dryRunPayload = structuredClone(exportRes.body);
+  dryRunPayload.data.home.headline = 'SHOULD NOT SAVE';
+  dryRunPayload.data.admins = [{ id: 'evil', username: 'hacker', role: 'super_admin' }];
+
+  const dryRunRes = await request('/api/content/import?dryRun=true', {
+    method: 'POST',
+    headers: superHeaders,
+    body: JSON.stringify(dryRunPayload),
+  });
+  assert.equal(dryRunRes.status, 200);
+  assert.equal(dryRunRes.body.dryRun, true);
+  assert.equal(dryRunRes.body.data.currentCounts.members, 6);
+  assert.equal(dryRunRes.body.data.importCounts.members, 6);
+
+  const afterDryRun = await request('/api/content');
+  assert.equal(afterDryRun.body.data.version, versionBeforeImport);
+  assert.equal(afterDryRun.body.data.home.headline, 'HOSANA STUDIO V2');
+
+  // Actual import strips admins, creates hosana-db.backup.json, and bumps version
+  const realImportPayload = structuredClone(exportRes.body);
+  realImportPayload.data.home.headline = 'HOSANA STUDIO IMPORTED';
+  realImportPayload.data.admins = [{ id: 'evil', username: 'hacker', role: 'super_admin' }];
+
+  const realImportRes = await request('/api/content/import', {
+    method: 'POST',
+    headers: superHeaders,
+    body: JSON.stringify(realImportPayload),
+  });
+  assert.equal(realImportRes.status, 200);
+  assert.equal(realImportRes.body.data.home.headline, 'HOSANA STUDIO IMPORTED');
+  assert.equal(realImportRes.body.data.version, versionBeforeImport + 1);
+
+  const backupPath = path.join(tempDir, 'hosana-db.backup.json');
+  const backupRaw = await fs.readFile(backupPath, 'utf8');
+  const backupJson = JSON.parse(backupRaw);
+  assert.equal(backupJson.home.headline, 'HOSANA STUDIO V2');
+  assert.equal(backupJson.version, versionBeforeImport);
+
+  // Admins were NOT overwritten by import
+  const adminsAfterImport = await request('/api/auth/admins', { headers: superHeaders });
+  assert.equal(adminsAfterImport.status, 200);
+  assert.equal(adminsAfterImport.body.data.some((a) => a.username === 'hacker'), false);
+  assert.equal(adminsAfterImport.body.data.length, 2);
+
+  // Clean up editor & test bookings
+  await request(`/api/auth/admins/${editorId}`, { method: 'DELETE', headers: superHeaders });
+  await request(`/api/bookings/${b1.body.data.id}`, { method: 'DELETE', headers: superHeaders });
+  await request(`/api/bookings/${b2.body.data.id}`, { method: 'DELETE', headers: superHeaders });
+});
+
+test('audioUrl enforces HTTPS or safe relative paths, and production env checks fail fast', async () => {
+  const loginRes = await request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: testPassword }),
+  });
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${loginRes.body.token}`,
+  };
+
+  for (const badAudioUrl of [
+    'http://example.com/track.mp3',
+    'javascript:alert(1)',
+    'vbscript:msgbox(1)',
+    'data:text/html,<script>alert(1)</script>',
+    '//evil.com/track.mp3',
+    '/\\evil.com/track.mp3',
+  ]) {
+    const res = await request('/api/content/audio', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Unsafe Track', audioUrl: badAudioUrl }),
+    });
+    assert.equal(res.status, 400, `Expected 400 for audioUrl: ${badAudioUrl}`);
+  }
+
+  const exportRes = await request('/api/content/export', { headers: authHeaders });
+  const badImport = structuredClone(exportRes.body);
+  badImport.data.audio[0].audioUrl = 'http://insecure.example.com/song.mp3';
+  const badImportRes = await request('/api/content/import', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify(badImport),
+  });
+  assert.equal(badImportRes.status, 400);
+
+  for (const goodAudioUrl of ['https://cdn.example.com/live.mp3', '/audio/live.mp3']) {
+    const okRes = await request('/api/content/audio', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Safe Track', audioUrl: goodAudioUrl }),
+    });
+    assert.equal(okRes.status, 201, `Expected 201 for safe audioUrl: ${goodAudioUrl}`);
+    await request(`/api/content/audio/${okRes.body.data.id}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+  }
+
+  // Production fail-fast checks on config/env.js
+  const runEnvCheck = (overrides) =>
+    spawnSync(process.execPath, ['-e', "import('./src/config/env.js')"], {
+      cwd: path.resolve('.'),
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        ADMIN_USERNAME: 'admin',
+        ADMIN_PASSWORD_HASH: `scrypt$${salt}$${hash}`,
+        JWT_SECRET: 'a'.repeat(64),
+        CLIENT_ORIGIN: 'https://frontend-six-tau-v6lgkg5mk4.vercel.app',
+        ...overrides,
+      },
+      encoding: 'utf8',
+    });
+
+  for (const badEnv of [
+    { JWT_SECRET: 'too_short_secret' },
+    { JWT_SECRET: 'hosana_jwt_secret_example_key_2026_change_in_prod' },
+    { JWT_SECRET: 'change_me_please_00000000000000000000' },
+    { CLIENT_ORIGIN: '*' },
+    { CLIENT_ORIGIN: 'https://app.example.com, *' },
+    { CLIENT_ORIGIN: ' , ' },
+  ]) {
+    const result = runEnvCheck(badEnv);
+    assert.notEqual(result.status, 0, `Expected env.js to fail for ${JSON.stringify(badEnv)}`);
+  }
+
+  const validProd = runEnvCheck({});
+  assert.equal(validProd.status, 0, `Expected valid production env to pass: ${validProd.stderr}`);
 });

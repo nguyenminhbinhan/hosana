@@ -1,17 +1,21 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import api, { DEFAULT_CONTENT } from './services/api';
+import audioEngine from './services/audioEngine';
 import Navbar from './components/Navbar';
 import Footer from './components/Footer';
 import ProtectedRoute from './components/ProtectedRoute';
+import ErrorBoundary from './components/ErrorBoundary';
+import StageSpinner from './components/StageSpinner';
 import HomePage from './pages/HomePage';
 import BandPage from './pages/BandPage';
 import InstrumentsPage from './pages/InstrumentsPage';
 import ShowsPage from './pages/ShowsPage';
 import AudioPage from './pages/AudioPage';
 import ContactPage from './pages/ContactPage';
-import LoginPage from './pages/LoginPage';
-import AdminPage from './pages/AdminPage';
+
+const LoginPage = lazy(() => import('./pages/LoginPage'));
+const AdminPage = lazy(() => import('./pages/AdminPage'));
 
 export default function App() {
   const { pathname } = useLocation();
@@ -37,6 +41,7 @@ export default function App() {
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    audioEngine.stopTrackAndPreviews();
   }, [pathname]);
 
   return (
@@ -69,24 +74,28 @@ export default function App() {
           </div>
         )}
 
-        <Routes>
-          <Route path="/" element={<HomePage content={content} />} />
-          <Route path="/band" element={<BandPage content={content} />} />
-          <Route path="/instruments" element={<InstrumentsPage content={content} />} />
-          <Route path="/shows" element={<ShowsPage content={content} />} />
-          <Route path="/audio" element={<AudioPage content={content} />} />
-          <Route path="/contact" element={<ContactPage content={content} />} />
-          <Route path="/login" element={<LoginPage />} />
-          <Route
-            path="/admin"
-            element={
-              <ProtectedRoute>
-                <AdminPage content={content} reloadContent={reloadContent} />
-              </ProtectedRoute>
-            }
-          />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+        <ErrorBoundary>
+          <Suspense fallback={<StageSpinner />}>
+            <Routes>
+              <Route path="/" element={<HomePage content={content} />} />
+              <Route path="/band" element={<BandPage content={content} />} />
+              <Route path="/instruments" element={<InstrumentsPage content={content} />} />
+              <Route path="/shows" element={<ShowsPage content={content} />} />
+              <Route path="/audio" element={<AudioPage content={content} />} />
+              <Route path="/contact" element={<ContactPage content={content} />} />
+              <Route path="/login" element={<LoginPage />} />
+              <Route
+                path="/admin"
+                element={
+                  <ProtectedRoute>
+                    <AdminPage content={content} reloadContent={reloadContent} />
+                  </ProtectedRoute>
+                }
+              />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
+        </ErrorBoundary>
       </main>
 
       <Footer contact={content?.contact} />

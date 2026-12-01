@@ -3,13 +3,37 @@ import {
   exportDatabase,
   getPublicContent,
   importDatabase,
+  previewImportDatabase,
   updateDatabase,
 } from '../services/storage.service.js';
 
-function createHttpError(statusCode, message) {
+function createHttpError(statusCode, message, extra = null) {
   const err = new Error(message);
   err.statusCode = statusCode;
+  if (extra && typeof extra === 'object') {
+    err.extra = extra;
+  }
   return err;
+}
+
+function assertExpectedVersion(req, db) {
+  const rawExpected = req.body?.expectedVersion;
+  if (rawExpected !== undefined && rawExpected !== null && rawExpected !== '') {
+    if (Number(rawExpected) !== Number(db.version)) {
+      throw createHttpError(
+        409,
+        'Dữ liệu vừa được cập nhật ở phiên khác. Vui lòng tải lại dữ liệu mới nhất.',
+        { currentVersion: db.version }
+      );
+    }
+  }
+}
+
+function bumpContentMeta(db) {
+  const currentVersion =
+    Number.isInteger(db.version) && db.version >= 1 ? db.version : 1;
+  db.version = currentVersion + 1;
+  db.updatedAt = new Date().toISOString();
 }
 
 function getCollectionRef(db, pathParts) {
@@ -26,19 +50,22 @@ function makeCollectionHandlers({ pathParts, prefix, label }) {
     create: async (req, res, next) => {
       try {
         let createdItem;
-        await updateDatabase((db) => {
+        const updatedDb = await updateDatabase((db) => {
           const { list } = getCollectionRef(db, pathParts);
           createdItem = {
             id: `${prefix}-${crypto.randomUUID().slice(0, 8)}`,
             ...req.validatedBody,
           };
           list.push(createdItem);
+          bumpContentMeta(db);
           return db;
         });
 
         return res.status(201).json({
           ok: true,
           data: createdItem,
+          version: updatedDb.version,
+          updatedAt: updatedDb.updatedAt,
         });
       } catch (err) {
         return next(err);
@@ -50,7 +77,8 @@ function makeCollectionHandlers({ pathParts, prefix, label }) {
         const { id } = req.params;
         let updatedItem;
 
-        await updateDatabase((db) => {
+        const updatedDb = await updateDatabase((db) => {
+          assertExpectedVersion(req, db);
           const { list } = getCollectionRef(db, pathParts);
           const idx = list.findIndex((item) => item.id === id);
           if (idx === -1) {
@@ -62,12 +90,15 @@ function makeCollectionHandlers({ pathParts, prefix, label }) {
             id,
           };
           list[idx] = updatedItem;
+          bumpContentMeta(db);
           return db;
         });
 
         return res.json({
           ok: true,
           data: updatedItem,
+          version: updatedDb.version,
+          updatedAt: updatedDb.updatedAt,
         });
       } catch (err) {
         return next(err);
@@ -79,7 +110,7 @@ function makeCollectionHandlers({ pathParts, prefix, label }) {
         const { id } = req.params;
         let removedItem;
 
-        await updateDatabase((db) => {
+        const updatedDb = await updateDatabase((db) => {
           const { parent, key, list } = getCollectionRef(db, pathParts);
           const idx = list.findIndex((item) => item.id === id);
           if (idx === -1) {
@@ -87,12 +118,15 @@ function makeCollectionHandlers({ pathParts, prefix, label }) {
           }
           removedItem = list[idx];
           parent[key] = list.filter((item) => item.id !== id);
+          bumpContentMeta(db);
           return db;
         });
 
         return res.json({
           ok: true,
           data: removedItem,
+          version: updatedDb.version,
+          updatedAt: updatedDb.updatedAt,
         });
       } catch (err) {
         return next(err);
@@ -127,6 +161,20 @@ export async function exportContent(_req, res, next) {
 
 export async function importContent(req, res, next) {
   try {
+    const isDryRun =
+      req.query?.dryRun === 'true' ||
+      req.query?.dryRun === true ||
+      req.query?.dryRun === '1';
+
+    if (isDryRun) {
+      const preview = await previewImportDatabase(req.body);
+      return res.json({
+        ok: true,
+        dryRun: true,
+        data: preview,
+      });
+    }
+
     const data = await importDatabase(req.body);
     return res.json({
       ok: true,
@@ -140,12 +188,16 @@ export async function importContent(req, res, next) {
 export async function updateHome(req, res, next) {
   try {
     const updatedDb = await updateDatabase((db) => {
+      assertExpectedVersion(req, db);
       db.home = { ...db.home, ...req.validatedBody };
+      bumpContentMeta(db);
       return db;
     });
     return res.json({
       ok: true,
       data: updatedDb.home,
+      version: updatedDb.version,
+      updatedAt: updatedDb.updatedAt,
     });
   } catch (err) {
     return next(err);
@@ -155,12 +207,16 @@ export async function updateHome(req, res, next) {
 export async function updateStory(req, res, next) {
   try {
     const updatedDb = await updateDatabase((db) => {
+      assertExpectedVersion(req, db);
       db.band.story = { ...db.band.story, ...req.validatedBody };
+      bumpContentMeta(db);
       return db;
     });
     return res.json({
       ok: true,
       data: updatedDb.band.story,
+      version: updatedDb.version,
+      updatedAt: updatedDb.updatedAt,
     });
   } catch (err) {
     return next(err);
@@ -170,12 +226,16 @@ export async function updateStory(req, res, next) {
 export async function updateContact(req, res, next) {
   try {
     const updatedDb = await updateDatabase((db) => {
+      assertExpectedVersion(req, db);
       db.contact = { ...db.contact, ...req.validatedBody };
+      bumpContentMeta(db);
       return db;
     });
     return res.json({
       ok: true,
       data: updatedDb.contact,
+      version: updatedDb.version,
+      updatedAt: updatedDb.updatedAt,
     });
   } catch (err) {
     return next(err);

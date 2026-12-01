@@ -2,9 +2,22 @@ import { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import api from '../services/api';
 
+const ROLE_OPTIONS = [
+  { value: 'super_admin', label: 'Super Admin (Toàn quyền)' },
+  { value: 'editor', label: 'Editor (Biên tập nội dung)' }
+];
+
+function getRoleBadge(role) {
+  if (role === 'editor') {
+    return { label: 'Editor', className: 'status-pill status-pill--past' };
+  }
+  return { label: 'Super Admin', className: 'status-pill status-pill--upcoming' };
+}
+
 const EMPTY_CREATE = {
   username: '',
   displayName: '',
+  role: 'editor',
   password: '',
   confirmPassword: ''
 };
@@ -21,6 +34,7 @@ export default function AdminAccountManager({ compact = false }) {
   const [editForm, setEditForm] = useState({
     username: '',
     displayName: '',
+    role: 'super_admin',
     newPassword: '',
     confirmNewPassword: '',
     currentPassword: ''
@@ -52,6 +66,7 @@ export default function AdminAccountManager({ compact = false }) {
     setEditForm({
       username: admin.username || '',
       displayName: admin.displayName || '',
+      role: admin.role === 'editor' ? 'editor' : 'super_admin',
       newPassword: '',
       confirmNewPassword: '',
       currentPassword: ''
@@ -88,6 +103,7 @@ export default function AdminAccountManager({ compact = false }) {
       const updated = await api.updateAdmin(editTarget.id, {
         username: editForm.username.trim(),
         displayName: editForm.displayName.trim() || editForm.username.trim(),
+        role: editForm.role,
         newPassword: editForm.newPassword || '',
         currentPassword: editForm.currentPassword
       });
@@ -133,6 +149,7 @@ export default function AdminAccountManager({ compact = false }) {
       const created = await api.createAdmin({
         username: createForm.username.trim(),
         displayName: createForm.displayName.trim() || createForm.username.trim(),
+        role: createForm.role,
         password: createForm.password
       });
       setCreateForm(EMPTY_CREATE);
@@ -169,7 +186,9 @@ export default function AdminAccountManager({ compact = false }) {
   return (
     <div className="d-flex flex-column gap-4">
       {notice.message && (
-        <div className={`alert alert-${notice.type} d-flex justify-content-between align-items-center mb-0 small py-2`}>
+        <div
+          className={`alert alert-${notice.type} d-flex justify-content-between align-items-center mb-0 small py-2`}
+        >
           <span>{notice.message}</span>
           <button
             type="button"
@@ -188,7 +207,7 @@ export default function AdminAccountManager({ compact = false }) {
               Danh sách Tài khoản Admin ({admins.length})
             </h3>
             <div className="small text-stage-muted">
-              Chọn <strong>Sửa</strong> để đổi tên đăng nhập hoặc mật khẩu.
+              Chọn <strong>Sửa</strong> để đổi tên đăng nhập, phân quyền hoặc mật khẩu.
             </div>
           </div>
           <button
@@ -211,6 +230,7 @@ export default function AdminAccountManager({ compact = false }) {
             {admins.map((item) => {
               const isSelf =
                 (user?.id && user.id === item.id) || user?.username === item.username;
+              const badge = getRoleBadge(item.role);
               return (
                 <div
                   key={item.id}
@@ -224,8 +244,11 @@ export default function AdminAccountManager({ compact = false }) {
                 >
                   <div>
                     <div className="d-flex align-items-center gap-2 flex-wrap">
-                      <span className="fw-semibold text-ivory">{item.displayName || item.username}</span>
+                      <span className="fw-semibold text-ivory">
+                        {item.displayName || item.username}
+                      </span>
                       <span className="font-mono small text-gold">@{item.username}</span>
+                      <span className={badge.className}>{badge.label}</span>
                       {isSelf && (
                         <span className="status-pill status-pill--gold">Đang đăng nhập</span>
                       )}
@@ -281,7 +304,7 @@ export default function AdminAccountManager({ compact = false }) {
           </div>
 
           <div className="row g-3">
-            <div className={compact ? 'col-12' : 'col-md-6'}>
+            <div className={compact ? 'col-12' : 'col-md-4'}>
               <label className="form-label small">Tên đăng nhập mới *</label>
               <input
                 type="text"
@@ -291,7 +314,7 @@ export default function AdminAccountManager({ compact = false }) {
                 required
               />
             </div>
-            <div className={compact ? 'col-12' : 'col-md-6'}>
+            <div className={compact ? 'col-12' : 'col-md-4'}>
               <label className="form-label small">Tên hiển thị</label>
               <input
                 type="text"
@@ -299,6 +322,20 @@ export default function AdminAccountManager({ compact = false }) {
                 value={editForm.displayName}
                 onChange={(e) => setEditForm({ ...editForm, displayName: e.target.value })}
               />
+            </div>
+            <div className={compact ? 'col-12' : 'col-md-4'}>
+              <label className="form-label small">Vai trò (Role)</label>
+              <select
+                className="form-select"
+                value={editForm.role}
+                onChange={(e) => setEditForm({ ...editForm, role: e.target.value })}
+              >
+                {ROLE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
             </div>
             <div className={compact ? 'col-12' : 'col-md-6'}>
               <label className="form-label small">Mật khẩu mới (để trống nếu giữ nguyên)</label>
@@ -352,26 +389,40 @@ export default function AdminAccountManager({ compact = false }) {
           Tạo thêm tài khoản Admin mới
         </h3>
         <div className="row g-3">
-          <div className={compact ? 'col-12' : 'col-md-6'}>
+          <div className={compact ? 'col-12' : 'col-md-4'}>
             <label className="form-label small">Tên đăng nhập *</label>
             <input
               type="text"
               className="form-control"
-              placeholder="VD: hosana.manager"
+              placeholder="VD: hosana.editor"
               value={createForm.username}
               onChange={(e) => setCreateForm({ ...createForm, username: e.target.value })}
               required
             />
           </div>
-          <div className={compact ? 'col-12' : 'col-md-6'}>
+          <div className={compact ? 'col-12' : 'col-md-4'}>
             <label className="form-label small">Tên hiển thị</label>
             <input
               type="text"
               className="form-control"
-              placeholder="VD: Quản lý Sân khấu"
+              placeholder="VD: Biên tập viên Sân khấu"
               value={createForm.displayName}
               onChange={(e) => setCreateForm({ ...createForm, displayName: e.target.value })}
             />
+          </div>
+          <div className={compact ? 'col-12' : 'col-md-4'}>
+            <label className="form-label small">Vai trò (Role)</label>
+            <select
+              className="form-select"
+              value={createForm.role}
+              onChange={(e) => setCreateForm({ ...createForm, role: e.target.value })}
+            >
+              {ROLE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           </div>
           <div className={compact ? 'col-12' : 'col-md-6'}>
             <label className="form-label small">Mật khẩu (tối thiểu 8 ký tự) *</label>

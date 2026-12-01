@@ -31,7 +31,7 @@ export function AuthProvider({ children }) {
 
   const login = useCallback(async (credentials) => {
     const res = await api.login(credentials);
-    const resolvedUser = res?.user || { username: credentials.username, role: 'admin' };
+    const resolvedUser = res?.user || { username: credentials.username, role: 'editor' };
     setUser(resolvedUser);
     return resolvedUser;
   }, []);

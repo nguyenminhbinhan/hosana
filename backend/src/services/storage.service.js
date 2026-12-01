@@ -3,10 +3,16 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import mysql from 'mysql2/promise';
 import env from '../config/env.js';
-import { isValidUrlOrEmpty } from '../utils/url.js';
+import {
+  isValidHttpsOrRelativeUrlOrEmpty,
+  isValidUrlOrEmpty,
+} from '../utils/url.js';
 
 export function createSeedData() {
+  const now = new Date().toISOString();
   return {
+    version: 1,
+    updatedAt: now,
     home: {
       badge: 'Sài Gòn • Indie Worship & Ambient Acoustic',
       headline: 'HOSANA STUDIO',
@@ -446,18 +452,66 @@ function buildDefaultAdminRecord() {
     id: 'adm-1',
     username: env.admin.username,
     displayName: 'Quản trị viên chính',
-    role: 'admin',
+    role: 'super_admin',
     passwordHash: env.admin.passwordHash,
     createdAt: now,
     updatedAt: now,
   };
 }
 
-function ensureAdminsArray(admins) {
-  if (Array.isArray(admins) && admins.length > 0) {
-    return admins;
+const VALID_ADMIN_ROLES = new Set(['super_admin', 'editor']);
+
+function normalizeAdminsArray(admins) {
+  if (!Array.isArray(admins) || admins.length === 0) {
+    return { admins: [buildDefaultAdminRecord()], changed: true };
   }
-  return [buildDefaultAdminRecord()];
+
+  let changed = false;
+  const normalized = admins.map((admin, idx) => {
+    if (VALID_ADMIN_ROLES.has(admin?.role)) {
+      return admin;
+    }
+    changed = true;
+    const isPrimary = admin?.id === 'adm-1' || idx === 0;
+    return {
+      ...admin,
+      role: isPrimary ? 'super_admin' : 'editor',
+    };
+  });
+
+  if (!normalized.some((admin) => admin.role === 'super_admin')) {
+    normalized[0] = { ...normalized[0], role: 'super_admin' };
+    changed = true;
+  }
+
+  return { admins: normalized, changed };
+}
+
+function normalizeDatabase(rawDb) {
+  const db = rawDb && typeof rawDb === 'object' ? { ...rawDb } : createSeedData();
+  let changed = false;
+
+  const parsedVersion = Number(db.version);
+  if (!Number.isInteger(parsedVersion) || parsedVersion < 1) {
+    db.version = 1;
+    changed = true;
+  } else if (db.version !== parsedVersion) {
+    db.version = parsedVersion;
+    changed = true;
+  }
+
+  if (typeof db.updatedAt !== 'string' || db.updatedAt.trim().length === 0) {
+    db.updatedAt = new Date().toISOString();
+    changed = true;
+  }
+
+  const { admins, changed: adminsChanged } = normalizeAdminsArray(db.admins);
+  if (adminsChanged) {
+    db.admins = admins;
+    changed = true;
+  }
+
+  return { db, changed };
 }
 
 let writeQueue = Promise.resolve();
@@ -465,6 +519,7 @@ let tidbPool = null;
 let tidbInitPromise = null;
 
 const TIDB_STORE_KEY = 'main';
+const TIDB_BACKUP_KEY = 'backup_before_import';
 const SYSTEM_SCHEMAS = new Set([
   'sys',
   'mysql',
@@ -558,6 +613,20 @@ async function ensureTidbReady() {
         'INSERT IGNORE INTO hosana_store (store_key, payload) VALUES (?, ?)',
         [TIDB_STORE_KEY, seedJson]
       );
+      const [rows] = await pool.query(
+        'SELECT payload FROM hosana_store WHERE store_key = ? LIMIT 1',
+        [TIDB_STORE_KEY]
+      );
+      if (Array.isArray(rows) && rows.length > 0) {
+        const parsed = JSON.parse(rows[0].payload);
+        const { db: normalized, changed } = normalizeDatabase(parsed);
+        if (changed) {
+          await pool.query(
+            'UPDATE hosana_store SET payload = ? WHERE store_key = ?',
+            [JSON.stringify(normalized), TIDB_STORE_KEY]
+          );
+        }
+      }
     })().catch((err) => {
       tidbInitPromise = null;
       throw err;
@@ -593,7 +662,11 @@ export async function ensureDatabase() {
     try {
       const raw = await fs.readFile(env.dataFilePath, 'utf8');
       if (raw.trim().length > 0) {
-        JSON.parse(raw);
+        const parsed = JSON.parse(raw);
+        const { db: normalized, changed } = normalizeDatabase(parsed);
+        if (changed) {
+          await writeFileAtomically(env.dataFilePath, normalized);
+        }
         return;
       }
     } catch (err) {
@@ -628,14 +701,12 @@ export async function readDatabase() {
       return seed;
     }
     const parsed = JSON.parse(rows[0].payload);
-    parsed.admins = ensureAdminsArray(parsed.admins);
-    return parsed;
+    return normalizeDatabase(parsed).db;
   }
 
   const raw = await fs.readFile(env.dataFilePath, 'utf8');
   const parsed = JSON.parse(raw);
-  parsed.admins = ensureAdminsArray(parsed.admins);
-  return parsed;
+  return normalizeDatabase(parsed).db;
 }
 
 export async function writeDatabase(nextData) {
@@ -655,7 +726,7 @@ export async function writeDatabase(nextData) {
   });
 }
 
-export async function updateDatabase(mutator) {
+export async function updateDatabase(mutator, { backupBeforeWrite = false } = {}) {
   if (env.db.enabled) {
     return enqueueWrite(async () => {
       await ensureDatabase();
@@ -667,12 +738,18 @@ export async function updateDatabase(mutator) {
           'SELECT payload FROM hosana_store WHERE store_key = ? FOR UPDATE',
           [TIDB_STORE_KEY]
         );
-        const current =
+        const rawCurrent =
           Array.isArray(rows) && rows.length > 0
             ? JSON.parse(rows[0].payload)
             : createSeedData();
-        current.admins = ensureAdminsArray(current.admins);
+        const current = normalizeDatabase(rawCurrent).db;
         const updated = await mutator(structuredClone(current));
+        if (backupBeforeWrite) {
+          await conn.query(
+            'INSERT INTO hosana_store (store_key, payload) VALUES (?, ?) ON DUPLICATE KEY UPDATE payload = VALUES(payload)',
+            [TIDB_BACKUP_KEY, JSON.stringify(current)]
+          );
+        }
         await conn.query(
           'INSERT INTO hosana_store (store_key, payload) VALUES (?, ?) ON DUPLICATE KEY UPDATE payload = VALUES(payload)',
           [TIDB_STORE_KEY, JSON.stringify(updated)]
@@ -700,9 +777,12 @@ export async function updateDatabase(mutator) {
     }
 
     const raw = await fs.readFile(env.dataFilePath, 'utf8');
-    const current = JSON.parse(raw);
-    current.admins = ensureAdminsArray(current.admins);
+    const current = normalizeDatabase(JSON.parse(raw)).db;
     const updated = await mutator(structuredClone(current));
+    if (backupBeforeWrite) {
+      const backupPath = path.join(path.dirname(env.dataFilePath), 'hosana-db.backup.json');
+      await writeFileAtomically(backupPath, current);
+    }
     await writeFileAtomically(env.dataFilePath, updated);
     return updated;
   });
@@ -710,8 +790,8 @@ export async function updateDatabase(mutator) {
 
 export async function getPublicContent() {
   const db = await readDatabase();
-  const { home, band, instruments, shows, audio, contact } = db;
-  return { home, band, instruments, shows, audio, contact };
+  const { home, band, instruments, shows, audio, contact, version, updatedAt } = db;
+  return { home, band, instruments, shows, audio, contact, version, updatedAt };
 }
 
 export async function exportDatabase() {
@@ -790,7 +870,7 @@ export function validateDatabaseStructure(candidate) {
   for (const track of candidate.audio) {
     if (
       !isPlainObject(track) ||
-      !isValidUrlOrEmpty(track.audioUrl) ||
+      !isValidHttpsOrRelativeUrlOrEmpty(track.audioUrl) ||
       !isValidUrlOrEmpty(track.coverUrl)
     ) {
       return 'Dữ liệu bản thu hoặc URL audio/cover trong bản import không hợp lệ.';
@@ -815,8 +895,16 @@ export function validateDatabaseStructure(candidate) {
   return null;
 }
 
-export async function importDatabase(payload) {
-  const candidate = isPlainObject(payload?.data) ? payload.data : payload;
+function extractValidatedImportCandidate(payload) {
+  if (isPlainObject(payload)) {
+    delete payload.admins;
+  }
+  const hasNestedData = isPlainObject(payload) && payload.data !== undefined;
+  const candidate = hasNestedData ? payload.data : payload;
+  if (isPlainObject(candidate)) {
+    delete candidate.admins;
+  }
+
   const validationError = validateDatabaseStructure(candidate);
   if (validationError) {
     const err = new Error(validationError);
@@ -824,17 +912,54 @@ export async function importDatabase(payload) {
     throw err;
   }
 
-  const saved = await updateDatabase((current) => ({
-    home: candidate.home,
-    band: candidate.band,
-    instruments: candidate.instruments,
-    shows: candidate.shows,
-    audio: candidate.audio,
-    contact: candidate.contact,
-    bookings: Array.isArray(candidate.bookings) ? candidate.bookings : current.bookings || [],
-    admins: ensureAdminsArray(current.admins),
-  }));
+  return candidate;
+}
 
-  const { home, band, instruments, shows, audio, contact } = saved;
-  return { home, band, instruments, shows, audio, contact };
+export async function previewImportDatabase(payload) {
+  const candidate = extractValidatedImportCandidate(payload);
+  const current = await readDatabase();
+
+  return {
+    currentCounts: {
+      members: Array.isArray(current.band?.members) ? current.band.members.length : 0,
+      instruments: Array.isArray(current.instruments) ? current.instruments.length : 0,
+      shows: Array.isArray(current.shows) ? current.shows.length : 0,
+      audio: Array.isArray(current.audio) ? current.audio.length : 0,
+      bookings: Array.isArray(current.bookings) ? current.bookings.length : 0,
+    },
+    importCounts: {
+      members: candidate.band.members.length,
+      instruments: candidate.instruments.length,
+      shows: candidate.shows.length,
+      audio: candidate.audio.length,
+      bookings: Array.isArray(candidate.bookings) ? candidate.bookings.length : 0,
+    },
+  };
+}
+
+export async function importDatabase(payload) {
+  const candidate = extractValidatedImportCandidate(payload);
+
+  const saved = await updateDatabase(
+    (current) => {
+      const currentVersion =
+        Number.isInteger(current.version) && current.version >= 1 ? current.version : 1;
+      return {
+        version: currentVersion + 1,
+        updatedAt: new Date().toISOString(),
+        home: candidate.home,
+        band: candidate.band,
+        instruments: candidate.instruments,
+        shows: candidate.shows,
+        audio: candidate.audio,
+        contact: candidate.contact,
+        bookings: Array.isArray(candidate.bookings) ? candidate.bookings : current.bookings || [],
+        admins: normalizeAdminsArray(current.admins).admins,
+      };
+    },
+    { backupBeforeWrite: true }
+  );
+
+  const { home, band, instruments, shows, audio, contact, version, updatedAt } = saved;
+  return { home, band, instruments, shows, audio, contact, version, updatedAt };
 }

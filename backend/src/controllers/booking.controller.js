@@ -14,6 +14,7 @@ export async function createBooking(req, res, next) {
       id: `bkg-${crypto.randomUUID().slice(0, 8)}`,
       ...req.validatedBody,
       status: 'new',
+      internalNote: '',
       adminNote: '',
       createdAt: now,
       updatedAt: now,
@@ -36,10 +37,34 @@ export async function createBooking(req, res, next) {
   }
 }
 
-export async function listBookings(_req, res, next) {
+export async function listBookings(req, res, next) {
   try {
     const db = await readDatabase();
-    const bookings = Array.isArray(db.bookings) ? [...db.bookings] : [];
+    let bookings = Array.isArray(db.bookings) ? [...db.bookings] : [];
+
+    const rawStatus = typeof req.query?.status === 'string' ? req.query.status.trim() : '';
+    if (rawStatus && rawStatus.toLowerCase() !== 'all') {
+      const targetStatus = rawStatus.toLowerCase();
+      bookings = bookings.filter(
+        (b) => String(b?.status || '').toLowerCase() === targetStatus
+      );
+    }
+
+    const rawSearch = typeof req.query?.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    if (rawSearch) {
+      bookings = bookings.filter((b) => {
+        const fields = [
+          b?.name,
+          b?.phone,
+          b?.email,
+          b?.message,
+          b?.bookingType,
+          b?.internalNote,
+        ];
+        return fields.some((val) => String(val || '').toLowerCase().includes(rawSearch));
+      });
+    }
+
     bookings.sort((a, b) =>
       String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
     );
