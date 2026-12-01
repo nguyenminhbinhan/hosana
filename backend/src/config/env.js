@@ -1,0 +1,58 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const backendRoot = path.resolve(__dirname, '../..');
+
+dotenv.config({ path: path.join(backendRoot, '.env'), quiet: true });
+
+const REQUIRED_VARS = ['JWT_SECRET', 'ADMIN_USERNAME', 'ADMIN_PASSWORD_HASH'];
+
+for (const key of REQUIRED_VARS) {
+  const value = process.env[key];
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new Error(`Missing required environment variable: ${key}`);
+  }
+}
+
+const nodeEnv = (process.env.NODE_ENV || 'development').trim();
+const rawOrigin = (process.env.CLIENT_ORIGIN || 'http://localhost:5173').trim();
+const origins = rawOrigin
+  .split(',')
+  .map((item) => item.trim())
+  .filter((item) => Boolean(item) && item !== '*');
+
+const rawDataPath = (process.env.DATA_FILE_PATH || './src/data/hosana-db.json').trim();
+const dataFilePath = path.isAbsolute(rawDataPath)
+  ? rawDataPath
+  : path.resolve(backendRoot, rawDataPath);
+
+const parsedPort = Number.parseInt(process.env.PORT || '4000', 10);
+
+export const env = Object.freeze({
+  backendRoot,
+  nodeEnv,
+  isProd: nodeEnv === 'production',
+  port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 4000,
+  clientOrigin: origins.length === 1 ? origins[0] : origins,
+  admin: Object.freeze({
+    username: process.env.ADMIN_USERNAME.trim(),
+    passwordHash: process.env.ADMIN_PASSWORD_HASH.trim(),
+  }),
+  jwt: Object.freeze({
+    secret: process.env.JWT_SECRET.trim(),
+    expiresIn: (process.env.JWT_EXPIRES_IN || '8h').trim(),
+  }),
+  cloudinary: Object.freeze({
+    cloudName: (process.env.CLOUDINARY_CLOUD_NAME || '').trim(),
+    apiKey: (process.env.CLOUDINARY_API_KEY || '').trim(),
+    apiSecret: (process.env.CLOUDINARY_API_SECRET || '').trim(),
+    folder: (process.env.CLOUDINARY_FOLDER || 'hosana').trim() || 'hosana',
+    uploadPreset: (process.env.CLOUDINARY_UPLOAD_PRESET || '').trim(),
+  }),
+  dataFilePath,
+});
+
+export default env;
